@@ -56,9 +56,15 @@ public:
     IPromptService(const IPromptService&) = delete;
     IPromptService& operator=(const IPromptService&) = delete;
 
-    virtual Result<PromptDocument> getPrompt() const = 0;
-    virtual Result<PromptDocument> savePrompt(const std::string& content) = 0;
-    virtual Result<PromptDocument> resetDefaultPrompt() = 0;
+    virtual Result<PromptCatalog> getCatalog() const = 0;
+    virtual Result<PromptCatalog> selectTemplate(const std::string& id) = 0;
+    virtual Result<PromptCatalog> createTemplate(const std::string& name,
+                                                 const std::string& content,
+                                                 bool setActive) = 0;
+    virtual Result<PromptCatalog> updateTemplate(const std::string& id,
+                                                 const std::string& name,
+                                                 const std::string& content) = 0;
+    virtual Result<PromptCatalog> deleteTemplate(const std::string& id) = 0;
 
 protected:
     IPromptService() = default;

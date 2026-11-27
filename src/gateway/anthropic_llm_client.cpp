@@ -350,7 +350,7 @@ Result<std::vector<domain::SearchTopicPlan>> AnthropicLlmClient::planTopics(
 
     nlohmann::json toolSchema = {
         {"name", "emit_search_plan"},
-        {"description", "输出 3~4 个互不重叠的 C++/Linux 中高难度技术检索主题计划"},
+        {"description", "根据系统提示词要求，输出 3~4 个互不重叠的技术检索主题计划"},
         {"input_schema",
          {{"type", "object"},
           {"required", nlohmann::json::array({"topics"})},
@@ -373,8 +373,8 @@ Result<std::vector<domain::SearchTopicPlan>> AnthropicLlmClient::planTopics(
                     {"items", {{"type", "string"}}}}}}}}}}}}}}}};
 
     const std::string userMsg =
-        "请根据系统提示词规划 4 个互不重叠的 C++ / Linux 深水区检索主题（其中第 4 个作为备选），"
-        "每个主题给出 1~2 条精炼的 2~4 词搜索短语（例如 \"cppreference memory_order\"、\"man7 sigaction\"、\"linux epoll ET\"，切勿写超过 5 个词的长句！），"
+        "请严格遵循系统提示词（System Prompt）设定的技术领域、目标读者水平与选题深度准则，规划 4 个互不重叠的技术检索主题（其中第 4 个作为备选），"
+        "每个主题给出 1~2 条精炼的 2~4 词搜索短语（例如 \"cppreference unique_ptr\"、\"man7 epoll\"、\"linux tcp close_wait\"，切勿写超过 5 个词的长句！），"
         "严禁与以下【已学与在途主题清单】重复，直接调用 emit_search_plan 工具输出：\n" +
         formatExcludedFingerprints(excludedFingerprints);
 

@@ -105,6 +105,7 @@ private:
 
 class PromptService final : public IPromptService {
 public:
+    static constexpr std::size_t kMaxPromptNameCodePoints = 40;
     static constexpr std::size_t kMinPromptCodePoints = 50;
     static constexpr std::size_t kMaxPromptCodePoints = 8000;
 
@@ -112,9 +113,15 @@ public:
                   std::shared_ptr<DailyCardService> dailyCardService = nullptr);
     ~PromptService() override = default;
 
-    Result<PromptDocument> getPrompt() const override;
-    Result<PromptDocument> savePrompt(const std::string& content) override;
-    Result<PromptDocument> resetDefaultPrompt() override;
+    Result<PromptCatalog> getCatalog() const override;
+    Result<PromptCatalog> selectTemplate(const std::string& id) override;
+    Result<PromptCatalog> createTemplate(const std::string& name,
+                                         const std::string& content,
+                                         bool setActive) override;
+    Result<PromptCatalog> updateTemplate(const std::string& id,
+                                         const std::string& name,
+                                         const std::string& content) override;
+    Result<PromptCatalog> deleteTemplate(const std::string& id) override;
 
 private:
     std::shared_ptr<ports::IPromptStore> promptStore_;

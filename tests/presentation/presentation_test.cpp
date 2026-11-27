@@ -214,9 +214,23 @@ public:
 
 class MockPromptService : public domain::IPromptService {
 public:
-    MOCK_METHOD(Result<domain::PromptDocument>, getPrompt, (), (const, override));
-    MOCK_METHOD(Result<domain::PromptDocument>, savePrompt, (const std::string&), (override));
-    MOCK_METHOD(Result<domain::PromptDocument>, resetDefaultPrompt, (), (override));
+    MOCK_METHOD(Result<domain::PromptCatalog>, getCatalog, (), (const, override));
+    MOCK_METHOD(Result<domain::PromptCatalog>,
+                selectTemplate,
+                (const std::string&),
+                (override));
+    MOCK_METHOD(Result<domain::PromptCatalog>,
+                createTemplate,
+                (const std::string&, const std::string&, bool),
+                (override));
+    MOCK_METHOD(Result<domain::PromptCatalog>,
+                updateTemplate,
+                (const std::string&, const std::string&, const std::string&),
+                (override));
+    MOCK_METHOD(Result<domain::PromptCatalog>,
+                deleteTemplate,
+                (const std::string&),
+                (override));
 };
 
 class MockHistoryService : public domain::IHistoryService {
@@ -474,6 +488,39 @@ TEST(JsonIpcRouterValidationTest, RejectsMalformedJsonAndInvalidParametersCleanl
     EXPECT_EQ(j2["id"], "r-empty");
     EXPECT_FALSE(j2["ok"].get<bool>());
     EXPECT_EQ(j2["error"]["code"], "InvalidArgument");
+
+    // Verify multi-template prompt.* RPC routes and parameter validation
+    domain::PromptCatalog sampleCatalog{
+        "builtin-practical",
+        {
+            {"builtin-practical", "工程实战进阶", "实用进阶提示词内容...", true},
+            {"custom-1", "自定义实战", "用户新增的提示词内容...", false},
+        }};
+    EXPECT_CALL(*promptSvc, getCatalog()).WillOnce(Return(sampleCatalog));
+    std::string getCatResp;
+    pillRec->webView.rpcHandler(
+        R"({"id":"p-cat","method":"prompt.getCatalog","params":{}})",
+        [&getCatResp](const std::string& r) { getCatResp = r; });
+    auto jCat = nlohmann::json::parse(getCatResp);
+    ASSERT_TRUE(jCat["ok"].get<bool>());
+    EXPECT_EQ(jCat["data"]["activeId"], "builtin-practical");
+    ASSERT_EQ(jCat["data"]["templates"].size(), 2U);
+    EXPECT_TRUE(jCat["data"]["templates"][0]["isBuiltin"].get<bool>());
+    EXPECT_FALSE(jCat["data"]["templates"][1]["isBuiltin"].get<bool>());
+
+    EXPECT_CALL(*promptSvc, createTemplate("新模板", "足够长的提示词内容...", true))
+        .WillOnce(Return(sampleCatalog));
+    std::string createResp;
+    pillRec->webView.rpcHandler(
+        R"({"id":"p-new","method":"prompt.create","params":{"name":"新模板","content":"足够长的提示词内容...","setActive":true}})",
+        [&createResp](const std::string& r) { createResp = r; });
+    EXPECT_TRUE(nlohmann::json::parse(createResp)["ok"].get<bool>());
+
+    std::string badSelectResp;
+    pillRec->webView.rpcHandler(
+        R"({"id":"p-bad","method":"prompt.select","params":{"id":"   "}})",
+        [&badSelectResp](const std::string& r) { badSelectResp = r; });
+    EXPECT_FALSE(nlohmann::json::parse(badSelectResp)["ok"].get<bool>());
 }
 
 } // namespace dailycard::presentation::testing

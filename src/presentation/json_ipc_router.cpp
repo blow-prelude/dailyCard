@@ -314,37 +314,92 @@ void JsonIpcRouter::handleRpc(const std::string& rawRequestJson,
         return;
     }
 
-    // 4. Prompt management
-    if (method == "prompt.get") {
-        auto res = promptService_->getPrompt();
+    // 4. Prompt template catalog management
+    if (method == "prompt.getCatalog") {
+        auto res = promptService_->getCatalog();
         if (!res) {
             reply(makeErrorResponse(reqId, res.error().code, res.error().message));
             return;
         }
-        reply(makeOkResponse(reqId, toJsonPrompt(*res)));
+        reply(makeOkResponse(reqId, toJsonPromptCatalog(*res)));
         return;
     }
-    if (method == "prompt.save") {
-        if (!params.contains("content") || !params["content"].is_string()) {
+    if (method == "prompt.select") {
+        auto idRes = requireNonEmptyStringParam(params, "id");
+        if (!idRes) {
+            reply(makeErrorResponse(reqId, idRes.error().code, idRes.error().message));
+            return;
+        }
+        auto res = promptService_->selectTemplate(*idRes);
+        if (!res) {
+            reply(makeErrorResponse(reqId, res.error().code, res.error().message));
+            return;
+        }
+        reply(makeOkResponse(reqId, toJsonPromptCatalog(*res)));
+        return;
+    }
+    if (method == "prompt.create") {
+        if (!params.contains("name") || !params["name"].is_string() ||
+            !params.contains("content") || !params["content"].is_string()) {
             reply(makeErrorResponse(
-                reqId, ErrorCode::InvalidArgument, "params.content must be string"));
+                reqId, ErrorCode::InvalidArgument, "params.name and params.content must be strings"));
             return;
         }
-        auto res = promptService_->savePrompt(params["content"].get<std::string>());
+        bool setActive = true;
+        if (params.contains("setActive") && !params["setActive"].is_null()) {
+            if (!params["setActive"].is_boolean()) {
+                reply(makeErrorResponse(
+                    reqId, ErrorCode::InvalidArgument, "params.setActive must be boolean"));
+                return;
+            }
+            setActive = params["setActive"].get<bool>();
+        }
+        auto res = promptService_->createTemplate(
+            params["name"].get<std::string>(),
+            params["content"].get<std::string>(),
+            setActive);
         if (!res) {
             reply(makeErrorResponse(reqId, res.error().code, res.error().message));
             return;
         }
-        reply(makeOkResponse(reqId, toJsonPrompt(*res)));
+        reply(makeOkResponse(reqId, toJsonPromptCatalog(*res)));
         return;
     }
-    if (method == "prompt.resetDefault") {
-        auto res = promptService_->resetDefaultPrompt();
+    if (method == "prompt.update") {
+        auto idRes = requireNonEmptyStringParam(params, "id");
+        if (!idRes) {
+            reply(makeErrorResponse(reqId, idRes.error().code, idRes.error().message));
+            return;
+        }
+        if (!params.contains("name") || !params["name"].is_string() ||
+            !params.contains("content") || !params["content"].is_string()) {
+            reply(makeErrorResponse(
+                reqId, ErrorCode::InvalidArgument, "params.name and params.content must be strings"));
+            return;
+        }
+        auto res = promptService_->updateTemplate(
+            *idRes,
+            params["name"].get<std::string>(),
+            params["content"].get<std::string>());
         if (!res) {
             reply(makeErrorResponse(reqId, res.error().code, res.error().message));
             return;
         }
-        reply(makeOkResponse(reqId, toJsonPrompt(*res)));
+        reply(makeOkResponse(reqId, toJsonPromptCatalog(*res)));
+        return;
+    }
+    if (method == "prompt.delete") {
+        auto idRes = requireNonEmptyStringParam(params, "id");
+        if (!idRes) {
+            reply(makeErrorResponse(reqId, idRes.error().code, idRes.error().message));
+            return;
+        }
+        auto res = promptService_->deleteTemplate(*idRes);
+        if (!res) {
+            reply(makeErrorResponse(reqId, res.error().code, res.error().message));
+            return;
+        }
+        reply(makeOkResponse(reqId, toJsonPromptCatalog(*res)));
         return;
     }
 

@@ -87,9 +87,16 @@ struct HistoryFilter {
     std::size_t limit{200};
 };
 
-struct PromptDocument {
+struct PromptTemplate {
+    std::string id;
+    std::string name;
     std::string content;
-    bool isCustom{false};
+    bool isBuiltin{false};
+};
+
+struct PromptCatalog {
+    std::string activeId;
+    std::vector<PromptTemplate> templates;
 };
 
 struct SearchTopicPlan {

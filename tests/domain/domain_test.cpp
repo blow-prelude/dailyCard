@@ -115,7 +115,19 @@ public:
     std::set<std::string> checkedCycles;
     std::optional<std::string> lastObservedCycle;
     AppSettings settings;
-    PromptDocument prompt{"内置默认测试抓取提示词模板内容，确保长度超过五十个字符以满足统一规则要求。", false};
+    PromptCatalog promptCatalog{
+        "builtin-practical",
+        {
+            {"builtin-practical",
+             "工程实战进阶（初中级实用）",
+             "内置实用进阶测试抓取提示词模板内容，面向初级工程师日常开发且确保长度超过五十个字符以满足统一规则。",
+             true},
+            {"builtin-deep",
+             "底层深水区追问（中高阶面试）",
+             "内置底层深水区测试抓取提示词模板内容，聚焦高阶底层机制且确保长度超过五十个字符以满足统一规则。",
+             true},
+        }};
+    int nextCustomPromptIdx{1};
 
     Result<std::optional<Card>> peekFrontCard() override {
         if (buffered.empty()) {
@@ -214,14 +226,63 @@ public:
                               "https://lwn.net/3");
     }
 
-    Result<PromptDocument> loadPrompt() override { return prompt; }
-    Result<PromptDocument> saveCustomPrompt(const std::string& content) override {
-        prompt = {content, true};
-        return prompt;
+    Result<PromptCatalog> loadCatalog() override { return promptCatalog; }
+    Result<PromptTemplate> loadActivePrompt() override {
+        for (const auto& t : promptCatalog.templates) {
+            if (t.id == promptCatalog.activeId) {
+                return t;
+            }
+        }
+        return promptCatalog.templates.front();
     }
-    Result<PromptDocument> resetToDefault() override {
-        prompt = {"默认提示词", false};
-        return prompt;
+    Result<PromptCatalog> selectActiveTemplate(const std::string& id) override {
+        for (const auto& t : promptCatalog.templates) {
+            if (t.id == id) {
+                promptCatalog.activeId = id;
+                return promptCatalog;
+            }
+        }
+        return fail(ErrorCode::NotFound, "InMemoryRepos", "Prompt template not found");
+    }
+    Result<PromptCatalog> createCustomTemplate(const std::string& name,
+                                               const std::string& content,
+                                               bool setActive) override {
+        const std::string id = "custom-" + std::to_string(nextCustomPromptIdx++);
+        promptCatalog.templates.push_back(PromptTemplate{id, name, content, false});
+        if (setActive) {
+            promptCatalog.activeId = id;
+        }
+        return promptCatalog;
+    }
+    Result<PromptCatalog> updateCustomTemplate(const std::string& id,
+                                               const std::string& name,
+                                               const std::string& content) override {
+        for (auto& t : promptCatalog.templates) {
+            if (t.id == id) {
+                if (t.isBuiltin) {
+                    return fail(ErrorCode::InvalidArgument, "InMemoryRepos", "Built-in read-only");
+                }
+                t.name = name;
+                t.content = content;
+                return promptCatalog;
+            }
+        }
+        return fail(ErrorCode::NotFound, "InMemoryRepos", "Prompt template not found");
+    }
+    Result<PromptCatalog> deleteCustomTemplate(const std::string& id) override {
+        for (auto it = promptCatalog.templates.begin(); it != promptCatalog.templates.end(); ++it) {
+            if (it->id == id) {
+                if (it->isBuiltin) {
+                    return fail(ErrorCode::InvalidArgument, "InMemoryRepos", "Built-in read-only");
+                }
+                promptCatalog.templates.erase(it);
+                if (promptCatalog.activeId == id) {
+                    promptCatalog.activeId = "builtin-practical";
+                }
+                return promptCatalog;
+            }
+        }
+        return fail(ErrorCode::NotFound, "InMemoryRepos", "Prompt template not found");
     }
 };
 
@@ -566,6 +627,53 @@ TEST(DailyCardAndSettingsServiceTest,
     EXPECT_EQ(listener->rollovers.size(), rolloversBefore + 1U);
     EXPECT_EQ(listener->rollovers.back().cycleId, "2026-11-28");
     EXPECT_FALSE(listener->rollovers.back().checkedInToday);
+}
+
+TEST(PromptServiceTest, ValidatesBoundsManagesMultipleTemplatesAndFeedsSelectedTemplateToPipeline) {
+    auto repos = std::make_shared<InMemoryRepos>();
+    auto search = std::make_shared<MockWebSearchEngine>();
+    auto extractor = std::make_shared<MockContentExtractor>();
+    auto llm = std::make_shared<MockLlmClient>();
+
+    CuratorPipeline pipeline(repos, repos, llm, search, extractor, nullptr);
+    PromptService promptSvc(repos);
+
+    auto cat = promptSvc.getCatalog();
+    ASSERT_TRUE(cat.has_value());
+    EXPECT_EQ(cat->activeId, "builtin-practical");
+    EXPECT_EQ(cat->templates.size(), 2U);
+
+    // Reject empty name, over-long name (> 40 chars), or short content (< 50 chars)
+    const std::string validPromptBody =
+        "你是一位注重日常实战的研发导师，专门面向初级工程师讲解容器生命周期、RAII、智能指针与网络套接字排障机制。";
+    EXPECT_EQ(promptSvc.createTemplate("   ", validPromptBody, true).error().code,
+              ErrorCode::InvalidArgument);
+    EXPECT_EQ(promptSvc.createTemplate(std::string(41, 'n'), validPromptBody, true).error().code,
+              ErrorCode::InvalidArgument);
+    EXPECT_EQ(promptSvc.createTemplate("短模板", "太短的正文内容不足五十个字", true).error().code,
+              ErrorCode::InvalidArgument);
+
+    // Create and activate a custom template
+    auto created = promptSvc.createTemplate("初级网络排障", validPromptBody, true);
+    ASSERT_TRUE(created.has_value());
+    ASSERT_EQ(created->templates.size(), 3U);
+    const std::string customId = created->activeId;
+    EXPECT_EQ(customId, "custom-1");
+
+    // Verify CuratorPipeline uses the newly selected active prompt template content
+    AppSettings cfg;
+    cfg.llm.baseUrl = "https://api.anthropic.com";
+    cfg.llm.apiKey = "sk-ant-test";
+
+    EXPECT_CALL(*llm, planTopics(_, validPromptBody, _, _))
+        .WillOnce(Return(fail(ErrorCode::Cancelled, "TestStop", "Verified prompt forwarding")));
+    (void)pipeline.runBatch(cfg, CancelToken{});
+
+    // Switch back to builtin-deep, then delete custom template
+    ASSERT_TRUE(promptSvc.selectTemplate("builtin-deep").has_value());
+    EXPECT_EQ(promptSvc.getCatalog()->activeId, "builtin-deep");
+    ASSERT_TRUE(promptSvc.deleteTemplate(customId).has_value());
+    EXPECT_EQ(promptSvc.getCatalog()->templates.size(), 2U);
 }
 
 } // namespace dailycard::domain::testing

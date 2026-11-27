@@ -1,6 +1,8 @@
 import type {
   AppSettingsDto,
   HistoryItemDto,
+  PromptCatalogDto,
+  PromptTemplateDto,
   SettingsTabId,
   ShellSnapshot,
   ThemeMode
@@ -8,6 +10,18 @@ import type {
 import { appStore } from '@/store/appStore';
 import { createSvgIcon, ICONS } from '@/utils/dom';
 import { formatConsumedTime, renderSafeCardBody } from '@/utils/safeText';
+
+const PROMPT_SKELETON_TEMPLATE = `你是一位资深技术研发导师，面向日常一线开发的工程师。请结合检索到的权威技术资料，生成 3 组互不重叠的工程实战知识点，每组包含 3 个由浅入深、紧密递进的知识点（共 9 个）。
+
+【选题与深度准则】
+1. 聚焦领域：（在此填写你关注的技术栈、模块方向与期望难度梯度）
+2. 讲透因果：拒绝干瘪概念罗列，结合实际工程场景讲清底层运行机制、常见踩坑原因与最佳实践。
+3. 组内三阶递进：第 1 张讲清核心工作机制，第 2 张剖析边界条件或典型缺陷原因，第 3 张给出工程解法或排查手段。
+4. 严格去重：绝不可与系统自动附加的【已学与在途主题清单】重复。
+
+【单卡输出规范】
+- 标题：具体的追问式问题（建议 45 个字符以内，硬上限 60 字符）。
+- 正文：直奔机制因果与实用结论，关键符号以反引号包裹，核心强调以双星号包裹，全文控制在 120～185 个字符以内（绝对不超过 200 字）。`;
 
 export interface SettingsMountOptions {
   initialTab?: SettingsTabId;
@@ -30,8 +44,16 @@ export function mountSettingsWidget(
     dailyResetTime: '13:30',
     theme: 'light'
   };
-  let promptContent = '';
-  let promptIsCustom = false;
+  let promptCatalog: PromptCatalogDto = {
+    activeId: 'builtin-practical',
+    templates: []
+  };
+  let selectedPromptId = 'builtin-practical';
+  let isCreatingPrompt = false;
+  let draftPromptName = '';
+  let draftPromptContent = '';
+  let pendingDeletePromptId: string | null = null;
+  let deleteConfirmTimer: number | undefined;
   let historyItems: HistoryItemDto[] = [];
   let historyQuery = '';
   let historyDomain = 'all';
@@ -329,77 +351,399 @@ export function mountSettingsWidget(
       dailyResetTime: inputResetTime.value || '13:30',
       theme: selectedTheme
     };
-    currentSettings = await appStore.dispatch('settings.save', payload);
-    cycleHintEl.textContent = `每日 ${currentSettings.dailyResetTime} 刷新周期`;
-    flashFeedback('✓ 配置已保存并生效');
+    try {
+      currentSettings = await appStore.dispatch('settings.save', payload);
+      cycleHintEl.textContent = `每日 ${currentSettings.dailyResetTime} 刷新周期`;
+      flashFeedback('✓ 配置已保存并生效');
+    } catch (err) {
+      flashFeedback(err instanceof Error ? err.message : String(err), true);
+    }
   });
   saveConfigRow.appendChild(btnSaveConfig);
 
   configPane.append(llmCard, searchCard, prefCard, saveConfigRow);
 
-  // --- Tab 2: Prompt Pane ---
+  // --- Tab 2: Multi-Template Prompt Pane ---
   const promptPane = document.createElement('div');
-  promptPane.className = 'hidden h-full flex flex-col space-y-3';
+  promptPane.className = 'hidden h-full flex flex-col gap-2.5';
 
-  const promptInfoBar = document.createElement('div');
-  promptInfoBar.className = 'flex items-center justify-between gap-2 text-xs';
   const promptNote = document.createElement('p');
-  promptNote.className = 'text-ink-muted';
+  promptNote.className = 'text-xs text-ink-muted leading-snug shrink-0';
   promptNote.textContent =
-    '每次后台触发 3×3 抓取前先读取此 Prompt，并在末尾自动拼接「已学历史 + 槽内待推去重指纹清单」。';
-  const promptBadge = document.createElement('span');
-  promptBadge.className = 'px-2 py-0.5 rounded-md bg-paper-subtle text-ink-muted shrink-0';
-  promptInfoBar.append(promptNote, promptBadge);
+    '自由选择内置不同难度的抓取模板，或手动新增专属模板；每次 3×3 抓取会自动选用「当前使用中」的模板并附加去重指纹。';
+
+  const templateStrip = document.createElement('div');
+  templateStrip.className =
+    'flex flex-wrap items-center gap-1.5 max-h-20 overflow-y-auto pr-1 shrink-0';
+
+  const editorHeaderBar = document.createElement('div');
+  editorHeaderBar.className =
+    'flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl border border-line bg-paper-subtle/55 shrink-0';
+
+  const editorTitleGroup = document.createElement('div');
+  editorTitleGroup.className = 'flex items-center gap-2 flex-1 min-w-[200px]';
+
+  const promptNameInput = document.createElement('input');
+  promptNameInput.type = 'text';
+  promptNameInput.maxLength = 40;
+  promptNameInput.placeholder = '输入模板名称（1～40 字符，如：C++ 日常排障实战）';
+  promptNameInput.className =
+    'flex-1 min-w-0 px-2.5 py-1 rounded-lg border border-line-strong bg-paper-elevated text-xs font-medium text-ink focus:outline-none focus:border-accent';
+
+  const builtinTitleText = document.createElement('span');
+  builtinTitleText.className = 'text-xs font-semibold text-ink truncate';
+
+  const builtinReadonlyTag = document.createElement('span');
+  builtinReadonlyTag.className =
+    'px-1.5 py-0.5 rounded border border-line bg-paper text-[11px] text-ink-muted shrink-0';
+  builtinReadonlyTag.textContent = '内置预设';
+
+  const editorHeaderActions = document.createElement('div');
+  editorHeaderActions.className = 'flex items-center gap-1.5 shrink-0';
+
+  editorHeaderBar.append(editorTitleGroup, editorHeaderActions);
 
   const promptTextarea = document.createElement('textarea');
+  promptTextarea.placeholder =
+    '在此编写你的抓取 Prompt 模板（50～8000 字符），可点击右上角「填入规范骨架」快速生成标准格式…';
   promptTextarea.className =
-    'flex-1 min-h-[260px] w-full p-3.5 rounded-xl border border-line-strong bg-paper-elevated text-xs leading-relaxed text-ink focus:outline-none focus:border-accent resize-none select-text';
+    'flex-1 min-h-[180px] w-full p-3.5 rounded-xl border border-line-strong bg-paper-elevated text-xs leading-relaxed text-ink focus:outline-none focus:border-accent resize-none select-text';
 
   const promptFooter = document.createElement('div');
-  promptFooter.className = 'flex items-center justify-between text-xs';
+  promptFooter.className = 'flex items-center justify-between gap-2 text-xs shrink-0';
   const promptLenReadout = document.createElement('span');
   promptLenReadout.className = 'font-mono text-ink-muted';
 
-  const promptActions = document.createElement('div');
-  promptActions.className = 'flex items-center gap-2';
-  const btnResetPrompt = document.createElement('button');
-  btnResetPrompt.type = 'button';
-  btnResetPrompt.className =
-    'dc-ease px-3 py-1.5 rounded-lg border border-line-strong bg-paper-subtle hover:border-accent text-ink';
-  btnResetPrompt.textContent = '恢复默认模板';
-  btnResetPrompt.addEventListener('click', async () => {
-    const res = await appStore.dispatch('prompt.resetDefault', {});
-    promptContent = res.content;
-    promptIsCustom = res.isCustom;
-    renderPromptForm();
-    flashFeedback('✓ 已恢复内置防浅显默认 Prompt');
-  });
+  const promptFooterActions = document.createElement('div');
+  promptFooterActions.className = 'flex items-center gap-2';
 
-  const btnSavePrompt = document.createElement('button');
-  btnSavePrompt.type = 'button';
-  btnSavePrompt.className =
-    'dc-ease px-4 py-1.5 rounded-lg bg-accent hover:bg-accent-hover text-accent-fg font-medium';
-  btnSavePrompt.textContent = '保存 Prompt';
-  btnSavePrompt.addEventListener('click', async () => {
-    const res = await appStore.dispatch('prompt.save', { content: promptTextarea.value });
-    promptContent = res.content;
-    promptIsCustom = res.isCustom;
-    renderPromptForm();
-    flashFeedback('✓ 抓取 Prompt 模板已更新');
+  promptFooter.append(promptLenReadout, promptFooterActions);
+  promptPane.append(promptNote, templateStrip, editorHeaderBar, promptTextarea, promptFooter);
+
+  const clearPendingDelete = () => {
+    pendingDeletePromptId = null;
+    window.clearTimeout(deleteConfirmTimer);
+  };
+
+  const getSelectedTemplate = (): PromptTemplateDto | undefined =>
+    promptCatalog.templates.find((t) => t.id === selectedPromptId) ?? promptCatalog.templates[0];
+
+  const updatePromptLengthReadout = () => {
+    const cpLen = Array.from(draftPromptContent.trim()).length;
+    promptLenReadout.textContent = `正文长度：${cpLen} / 8000 字符（需 ≥ 50）`;
+    promptLenReadout.className =
+      cpLen > 0 && (cpLen < 50 || cpLen > 8000)
+        ? 'font-mono text-danger'
+        : 'font-mono text-ink-muted';
+  };
+
+  promptNameInput.addEventListener('input', () => {
+    draftPromptName = promptNameInput.value;
   });
 
   promptTextarea.addEventListener('input', () => {
-    promptLenReadout.textContent = `模板长度：${promptTextarea.value.length} 字符`;
+    draftPromptContent = promptTextarea.value;
+    updatePromptLengthReadout();
   });
 
-  promptActions.append(btnResetPrompt, btnSavePrompt);
-  promptFooter.append(promptLenReadout, promptActions);
-  promptPane.append(promptInfoBar, promptTextarea, promptFooter);
+  const applyCatalogSnapshot = (nextCatalog: PromptCatalogDto, preferredSelectId?: string) => {
+    promptCatalog = nextCatalog;
+    isCreatingPrompt = false;
+    clearPendingDelete();
 
-  const renderPromptForm = () => {
-    promptTextarea.value = promptContent;
-    promptLenReadout.textContent = `模板长度：${promptContent.length} 字符`;
-    promptBadge.textContent = promptIsCustom ? '已自定义微调' : '内置标准模板';
+    const targetId = preferredSelectId ?? selectedPromptId;
+    const matched =
+      nextCatalog.templates.find((t) => t.id === targetId) ??
+      nextCatalog.templates.find((t) => t.id === nextCatalog.activeId) ??
+      nextCatalog.templates[0];
+
+    if (matched) {
+      selectedPromptId = matched.id;
+      draftPromptName = matched.name;
+      draftPromptContent = matched.content;
+    } else {
+      selectedPromptId = nextCatalog.activeId;
+      draftPromptName = '';
+      draftPromptContent = '';
+    }
+    renderPromptPane();
+  };
+
+  const enterCreatePromptMode = (prefillName = '', prefillContent = '') => {
+    clearPendingDelete();
+    isCreatingPrompt = true;
+    draftPromptName = prefillName;
+    draftPromptContent = prefillContent;
+    renderPromptPane();
+    promptNameInput.focus();
+  };
+
+  const handleSelectActiveTemplate = async (id: string) => {
+    try {
+      const updated = await appStore.dispatch('prompt.select', { id });
+      applyCatalogSnapshot(updated, id);
+      const chosen = updated.templates.find((t) => t.id === updated.activeId);
+      flashFeedback(`✓ 已切换当前抓取模板为「${chosen?.name ?? id}」`);
+    } catch (err) {
+      flashFeedback(err instanceof Error ? err.message : String(err), true);
+    }
+  };
+
+  const handleCreateTemplate = async () => {
+    try {
+      const prevIds = new Set(promptCatalog.templates.map((t) => t.id));
+      const updated = await appStore.dispatch('prompt.create', {
+        name: draftPromptName,
+        content: draftPromptContent,
+        setActive: true
+      });
+      const created = updated.templates.find((t) => !prevIds.has(t.id));
+      applyCatalogSnapshot(updated, created?.id ?? updated.activeId);
+      flashFeedback(`✓ 已新增并启用模板「${created?.name ?? draftPromptName.trim()}」`);
+    } catch (err) {
+      flashFeedback(err instanceof Error ? err.message : String(err), true);
+    }
+  };
+
+  const handleUpdateTemplate = async (id: string) => {
+    try {
+      const updated = await appStore.dispatch('prompt.update', {
+        id,
+        name: draftPromptName,
+        content: draftPromptContent
+      });
+      applyCatalogSnapshot(updated, id);
+      flashFeedback('✓ 自定义 Prompt 模板修改已保存');
+    } catch (err) {
+      flashFeedback(err instanceof Error ? err.message : String(err), true);
+    }
+  };
+
+  const handleDeleteTemplate = async (tpl: PromptTemplateDto) => {
+    if (pendingDeletePromptId !== tpl.id) {
+      pendingDeletePromptId = tpl.id;
+      renderPromptPane();
+      window.clearTimeout(deleteConfirmTimer);
+      deleteConfirmTimer = window.setTimeout(() => {
+        pendingDeletePromptId = null;
+        renderPromptPane();
+      }, 3000);
+      return;
+    }
+
+    try {
+      const updated = await appStore.dispatch('prompt.delete', { id: tpl.id });
+      applyCatalogSnapshot(updated, updated.activeId);
+      flashFeedback(`✓ 已删除自定义模板「${tpl.name}」`);
+    } catch (err) {
+      clearPendingDelete();
+      renderPromptPane();
+      flashFeedback(err instanceof Error ? err.message : String(err), true);
+    }
+  };
+
+  const renderPromptPane = () => {
+    // 1. Render top template selector strip
+    templateStrip.replaceChildren();
+    for (const tpl of promptCatalog.templates) {
+      const isSelected = !isCreatingPrompt && tpl.id === selectedPromptId;
+      const isActive = tpl.id === promptCatalog.activeId;
+
+      const pillBtn = document.createElement('button');
+      pillBtn.type = 'button';
+      pillBtn.className = isSelected
+        ? 'dc-ease inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-accent bg-accent-soft/60 text-xs font-semibold text-ink shadow-sm max-w-[240px]'
+        : 'dc-ease inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-line bg-paper-subtle/70 hover:border-line-strong text-xs text-ink-muted hover:text-ink max-w-[240px]';
+
+      if (isActive) {
+        const dot = document.createElement('span');
+        dot.className = 'w-2 h-2 rounded-full bg-sagedot shrink-0';
+        dot.title = '当前生效模板';
+        pillBtn.appendChild(dot);
+      }
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'truncate';
+      nameSpan.textContent = tpl.name;
+      pillBtn.appendChild(nameSpan);
+
+      if (tpl.isBuiltin) {
+        const tag = document.createElement('span');
+        tag.className = 'text-[10px] px-1 rounded bg-paper text-ink-faint shrink-0';
+        tag.textContent = '内置';
+        pillBtn.appendChild(tag);
+      }
+
+      pillBtn.addEventListener('click', () => {
+        clearPendingDelete();
+        isCreatingPrompt = false;
+        selectedPromptId = tpl.id;
+        draftPromptName = tpl.name;
+        draftPromptContent = tpl.content;
+        renderPromptPane();
+      });
+
+      templateStrip.appendChild(pillBtn);
+    }
+
+    const btnNewTpl = document.createElement('button');
+    btnNewTpl.type = 'button';
+    btnNewTpl.className = isCreatingPrompt
+      ? 'dc-ease inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-accent bg-accent text-accent-fg text-xs font-medium shadow-sm'
+      : 'dc-ease inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-dashed border-line-strong hover:border-accent text-xs font-medium text-accent bg-paper';
+    btnNewTpl.appendChild(createSvgIcon(ICONS.plus, 'w-3.5 h-3.5'));
+    const newSpan = document.createElement('span');
+    newSpan.textContent = '新建模板';
+    btnNewTpl.appendChild(newSpan);
+    btnNewTpl.addEventListener('click', () => {
+      if (!isCreatingPrompt) {
+        enterCreatePromptMode('', '');
+      }
+    });
+    templateStrip.appendChild(btnNewTpl);
+
+    // 2. Render editor header, textarea, and footer actions
+    editorTitleGroup.replaceChildren();
+    editorHeaderActions.replaceChildren();
+    promptFooterActions.replaceChildren();
+
+    const currentTpl = getSelectedTemplate();
+
+    if (isCreatingPrompt) {
+      const nameLbl = document.createElement('span');
+      nameLbl.className = 'text-xs font-medium text-ink-muted shrink-0';
+      nameLbl.textContent = '新模板名';
+      promptNameInput.value = draftPromptName;
+      editorTitleGroup.append(nameLbl, promptNameInput);
+
+      const btnFillSkeleton = document.createElement('button');
+      btnFillSkeleton.type = 'button';
+      btnFillSkeleton.className =
+        'dc-ease px-2.5 py-1 rounded-md border border-line-strong bg-paper hover:border-accent text-xs text-ink-muted hover:text-ink';
+      btnFillSkeleton.textContent = '填入规范骨架';
+      btnFillSkeleton.addEventListener('click', () => {
+        draftPromptContent = PROMPT_SKELETON_TEMPLATE;
+        promptTextarea.value = draftPromptContent;
+        updatePromptLengthReadout();
+        promptTextarea.focus();
+      });
+      editorHeaderActions.appendChild(btnFillSkeleton);
+
+      promptTextarea.readOnly = false;
+      promptTextarea.value = draftPromptContent;
+      promptTextarea.className =
+        'flex-1 min-h-[180px] w-full p-3.5 rounded-xl border border-line-strong bg-paper-elevated text-xs leading-relaxed text-ink focus:outline-none focus:border-accent resize-none select-text';
+
+      const btnCancelCreate = document.createElement('button');
+      btnCancelCreate.type = 'button';
+      btnCancelCreate.className =
+        'dc-ease px-3 py-1.5 rounded-lg border border-line-strong bg-paper-subtle hover:border-accent text-ink';
+      btnCancelCreate.textContent = '取消';
+      btnCancelCreate.addEventListener('click', () => {
+        applyCatalogSnapshot(promptCatalog, promptCatalog.activeId);
+      });
+
+      const btnConfirmCreate = document.createElement('button');
+      btnConfirmCreate.type = 'button';
+      btnConfirmCreate.className =
+        'dc-ease px-4 py-1.5 rounded-lg bg-accent hover:bg-accent-hover text-accent-fg font-medium';
+      btnConfirmCreate.textContent = '保存并启用';
+      btnConfirmCreate.addEventListener('click', () => {
+        void handleCreateTemplate();
+      });
+
+      promptFooterActions.append(btnCancelCreate, btnConfirmCreate);
+    } else if (currentTpl) {
+      const isActive = currentTpl.id === promptCatalog.activeId;
+
+      if (currentTpl.isBuiltin) {
+        builtinTitleText.textContent = currentTpl.name;
+        editorTitleGroup.append(builtinTitleText, builtinReadonlyTag);
+      } else {
+        const nameLbl = document.createElement('span');
+        nameLbl.className = 'text-xs font-medium text-ink-muted shrink-0';
+        nameLbl.textContent = '模板名称';
+        promptNameInput.value = draftPromptName;
+        editorTitleGroup.append(nameLbl, promptNameInput);
+      }
+
+      if (isActive) {
+        const activeBadge = document.createElement('span');
+        activeBadge.className =
+          'inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-sagedot/15 text-sagedot font-medium text-xs';
+        activeBadge.appendChild(createSvgIcon(ICONS.check, 'w-3.5 h-3.5'));
+        const txt = document.createElement('span');
+        txt.textContent = '当前使用中';
+        activeBadge.appendChild(txt);
+        editorHeaderActions.appendChild(activeBadge);
+      } else {
+        const btnActivate = document.createElement('button');
+        btnActivate.type = 'button';
+        btnActivate.className =
+          'dc-ease px-2.5 py-1 rounded-md bg-accent hover:bg-accent-hover text-accent-fg font-medium text-xs';
+        btnActivate.textContent = '设为当前使用';
+        btnActivate.addEventListener('click', () => {
+          void handleSelectActiveTemplate(currentTpl.id);
+        });
+        editorHeaderActions.appendChild(btnActivate);
+      }
+
+      const btnDuplicate = document.createElement('button');
+      btnDuplicate.type = 'button';
+      btnDuplicate.className =
+        'dc-ease inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-line-strong bg-paper hover:border-accent text-xs text-ink';
+      btnDuplicate.appendChild(createSvgIcon(ICONS.copy, 'w-3 h-3 text-ink-muted'));
+      const dupTxt = document.createElement('span');
+      dupTxt.textContent = '基于此模板新建';
+      btnDuplicate.appendChild(dupTxt);
+      btnDuplicate.addEventListener('click', () => {
+        const baseName = currentTpl.name.replace(/（.*?）$/, '').slice(0, 32);
+        enterCreatePromptMode(`${baseName} · 自定义`, currentTpl.content);
+      });
+      editorHeaderActions.appendChild(btnDuplicate);
+
+      if (!currentTpl.isBuiltin) {
+        const isConfirmingDel = pendingDeletePromptId === currentTpl.id;
+        const btnDelete = document.createElement('button');
+        btnDelete.type = 'button';
+        btnDelete.className = isConfirmingDel
+          ? 'dc-ease inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-danger text-white text-xs font-medium'
+          : 'dc-ease inline-flex items-center gap-1 px-2 py-1 rounded-md border border-line hover:border-danger text-xs text-ink-muted hover:text-danger';
+        btnDelete.appendChild(createSvgIcon(ICONS.trash, 'w-3 h-3'));
+        const delTxt = document.createElement('span');
+        delTxt.textContent = isConfirmingDel ? '确认删除？' : '删除';
+        btnDelete.appendChild(delTxt);
+        btnDelete.addEventListener('click', () => {
+          void handleDeleteTemplate(currentTpl);
+        });
+        editorHeaderActions.appendChild(btnDelete);
+      }
+
+      promptTextarea.readOnly = currentTpl.isBuiltin;
+      promptTextarea.value = draftPromptContent;
+      promptTextarea.className = currentTpl.isBuiltin
+        ? 'flex-1 min-h-[180px] w-full p-3.5 rounded-xl border border-line bg-paper-subtle/40 text-xs leading-relaxed text-ink/90 focus:outline-none resize-none select-text'
+        : 'flex-1 min-h-[180px] w-full p-3.5 rounded-xl border border-line-strong bg-paper-elevated text-xs leading-relaxed text-ink focus:outline-none focus:border-accent resize-none select-text';
+
+      if (currentTpl.isBuiltin) {
+        const readonlyHint = document.createElement('span');
+        readonlyHint.className = 'text-ink-muted';
+        readonlyHint.textContent = '内置模板只读 · 可点「基于此模板新建」或「+ 新建模板」定制';
+        promptFooterActions.appendChild(readonlyHint);
+      } else {
+        const btnSaveEdit = document.createElement('button');
+        btnSaveEdit.type = 'button';
+        btnSaveEdit.className =
+          'dc-ease px-4 py-1.5 rounded-lg bg-accent hover:bg-accent-hover text-accent-fg font-medium';
+        btnSaveEdit.textContent = '保存修改';
+        btnSaveEdit.addEventListener('click', () => {
+          void handleUpdateTemplate(currentTpl.id);
+        });
+        promptFooterActions.appendChild(btnSaveEdit);
+      }
+    }
+
+    updatePromptLengthReadout();
   };
 
   // --- Tab 3: Footprint & Buffer Pane ---
@@ -640,7 +984,7 @@ export function mountSettingsWidget(
     if (tab === 'config') {
       headerTitle.textContent = '接口与偏好设置';
     } else if (tab === 'prompt') {
-      headerTitle.textContent = '抓取内容与防浅显 Prompt 模板';
+      headerTitle.textContent = '抓取 Prompt 模板管理与难度切换';
     } else {
       headerTitle.textContent = '已学足迹与 3×3 缓冲槽概览';
       void reloadHistory();
@@ -648,23 +992,34 @@ export function mountSettingsWidget(
   };
 
   const syncInitialData = async () => {
-    const [cfg, prm] = await Promise.all([
+    const [cfgOutcome, catalogOutcome] = await Promise.allSettled([
       appStore.dispatch('settings.get', {}),
-      appStore.dispatch('prompt.get', {})
+      appStore.dispatch('prompt.getCatalog', {})
     ]);
-    currentSettings = cfg;
-    inputBaseUrl.value = cfg.anthropicBaseUrl;
-    inputApiKey.value = cfg.anthropicApiKey;
-    inputModel.value = cfg.anthropicModel;
-    inputSearxng.value = cfg.searxngBaseUrl;
-    inputResetTime.value = cfg.dailyResetTime || '13:30';
-    selectedTheme = cfg.theme;
-    updateThemeBtnStyles();
-    cycleHintEl.textContent = `每日 ${cfg.dailyResetTime || '13:30'} 刷新周期`;
 
-    promptContent = prm.content;
-    promptIsCustom = prm.isCustom;
-    renderPromptForm();
+    if (cfgOutcome.status === 'fulfilled') {
+      const cfg = cfgOutcome.value;
+      currentSettings = cfg;
+      inputBaseUrl.value = cfg.anthropicBaseUrl;
+      inputApiKey.value = cfg.anthropicApiKey;
+      inputModel.value = cfg.anthropicModel;
+      inputSearxng.value = cfg.searxngBaseUrl;
+      inputResetTime.value = cfg.dailyResetTime || '13:30';
+      selectedTheme = cfg.theme;
+      updateThemeBtnStyles();
+      cycleHintEl.textContent = `每日 ${cfg.dailyResetTime || '13:30'} 刷新周期`;
+    } else {
+      const reason = cfgOutcome.reason;
+      flashFeedback(reason instanceof Error ? reason.message : String(reason), true);
+    }
+
+    if (catalogOutcome.status === 'fulfilled') {
+      const catalog = catalogOutcome.value;
+      applyCatalogSnapshot(catalog, catalog.activeId);
+    } else {
+      const reason = catalogOutcome.reason;
+      flashFeedback(reason instanceof Error ? reason.message : String(reason), true);
+    }
   };
 
   const renderSnapshotMetrics = (snap: ShellSnapshot) => {
@@ -695,12 +1050,15 @@ export function mountSettingsWidget(
     }
   };
 
+  renderPromptPane();
   switchTab(activeTab);
   void syncInitialData();
   const unsubSnap = appStore.subscribe(renderSnapshotMetrics);
   const unsubTab = appStore.onOpenSettingsTab((tab) => switchTab(tab));
 
   return () => {
+    window.clearTimeout(feedbackTimer);
+    clearPendingDelete();
     unsubSnap();
     unsubTab();
   };

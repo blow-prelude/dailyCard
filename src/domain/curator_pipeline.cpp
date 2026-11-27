@@ -49,7 +49,7 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
                     "LLM configuration is incomplete");
     }
 
-    auto promptRes = promptStore_->loadPrompt();
+    auto promptRes = promptStore_->loadActivePrompt();
     if (!promptRes) {
         return Unexpected(promptRes.error());
     }
@@ -60,10 +60,10 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
     }
 
     if (onStageProgress) {
-        onStageProgress("1/3 正在规划 C++/Linux 检索主题…");
+        onStageProgress("1/3 正在规划技术检索主题…");
     }
-    logInfo("[Step 1/4] Planning candidate C++/Linux topics (excluded fingerprints: " +
-            std::to_string(excludedRes->size()) + ")");
+    logInfo("[Step 1/4] Planning candidate search topics with template '" + promptRes->id +
+            "' (excluded fingerprints: " + std::to_string(excludedRes->size()) + ")");
 
     auto topicsRes = llmClient_->planTopics(
         settings.llm, promptRes->content, *excludedRes, cancelToken);

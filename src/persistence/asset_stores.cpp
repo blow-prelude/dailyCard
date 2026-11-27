@@ -1,6 +1,8 @@
 #include "persistence/asset_stores.hpp"
 
 #include "dailycard/domain/card_text_policy.hpp"
+#include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -148,51 +150,114 @@ Result<std::vector<domain::CardGroup>> JsonSeedCardLoader::loadSeedGroups() {
 // --- FilePromptTemplateStore ---
 
 FilePromptTemplateStore::FilePromptTemplateStore(std::shared_ptr<pal::IPlatformPaths> paths)
-    : defaultPromptPath_(paths->resourceDir() / "prompts" / "default_curator.md"),
-      customPromptPath_(paths->configDir() / "custom_curator.md") {}
+    : promptsDir_(paths->resourceDir() / "prompts"),
+      catalogFilePath_(paths->configDir() / "prompt_templates.json"),
+      legacyCustomPromptPath_(paths->configDir() / "custom_curator.md") {}
 
-FilePromptTemplateStore::FilePromptTemplateStore(std::filesystem::path defaultPromptPath,
-                                                 std::filesystem::path customPromptPath)
-    : defaultPromptPath_(std::move(defaultPromptPath)),
-      customPromptPath_(std::move(customPromptPath)) {}
+FilePromptTemplateStore::FilePromptTemplateStore(std::filesystem::path promptsDir,
+                                                 std::filesystem::path configDir)
+    : promptsDir_(std::move(promptsDir)),
+      catalogFilePath_(configDir / "prompt_templates.json"),
+      legacyCustomPromptPath_(configDir / "custom_curator.md") {}
 
-Result<domain::PromptDocument> FilePromptTemplateStore::loadPrompt() {
+Result<std::vector<domain::PromptTemplate>>
+FilePromptTemplateStore::loadBuiltinTemplatesLocked() const {
+    struct BuiltinSpec {
+        const char* id;
+        const char* name;
+        const char* filename;
+    };
+    static constexpr BuiltinSpec kSpecs[] = {
+        {kBuiltinPracticalId, "工程实战进阶（初中级实用）", "practical_curator.md"},
+        {kBuiltinDeepId, "底层深水区追问（中高阶面试）", "default_curator.md"},
+    };
+
+    std::vector<domain::PromptTemplate> builtins;
+    builtins.reserve(2U);
+
+    for (const auto& spec : kSpecs) {
+        auto rawRes = readTextFile(promptsDir_ / spec.filename, "FilePromptTemplateStore");
+        if (!rawRes) {
+            return Unexpected(rawRes.error());
+        }
+        const auto trimmed = domain::CardTextPolicy::trimAsciiWhitespace(*rawRes);
+        if (trimmed.empty()) {
+            return fail(ErrorCode::StorageIoError,
+                        "FilePromptTemplateStore",
+                        std::string("Built-in prompt template is empty: ") + spec.filename);
+        }
+        builtins.push_back(domain::PromptTemplate{spec.id, spec.name, trimmed, true});
+    }
+    return builtins;
+}
+
+Result<FilePromptTemplateStore::PersistedState>
+FilePromptTemplateStore::loadPersistedStateLocked() const {
+    PersistedState state;
     std::error_code ec;
-    if (std::filesystem::exists(customPromptPath_, ec) && !ec) {
-        auto customRes = readTextFile(customPromptPath_, "FilePromptTemplateStore");
-        if (customRes) {
-            const auto trimmed = domain::CardTextPolicy::trimAsciiWhitespace(*customRes);
+
+    if (std::filesystem::exists(catalogFilePath_, ec) && !ec) {
+        auto rawRes = readTextFile(catalogFilePath_, "FilePromptTemplateStore");
+        if (!rawRes) {
+            return Unexpected(rawRes.error());
+        }
+        const nlohmann::json root = nlohmann::json::parse(*rawRes, nullptr, false);
+        if (root.is_discarded() || !root.is_object()) {
+            return fail(ErrorCode::StorageIoError,
+                        "FilePromptTemplateStore",
+                        "Malformed prompt_templates.json");
+        }
+
+        if (root.contains("activeId") && root["activeId"].is_string()) {
+            const auto aid =
+                domain::CardTextPolicy::trimAsciiWhitespace(root["activeId"].get<std::string>());
+            if (!aid.empty()) {
+                state.activeId = aid;
+            }
+        }
+
+        if (root.contains("customTemplates") && root["customTemplates"].is_array()) {
+            std::set<std::string> seenIds{kBuiltinPracticalId, kBuiltinDeepId};
+            for (const auto& item : root["customTemplates"]) {
+                if (!item.is_object()) {
+                    continue;
+                }
+                const auto id = domain::CardTextPolicy::trimAsciiWhitespace(
+                    item.value("id", std::string{}));
+                const auto name = domain::CardTextPolicy::trimAsciiWhitespace(
+                    item.value("name", std::string{}));
+                const auto content = domain::CardTextPolicy::trimAsciiWhitespace(
+                    item.value("content", std::string{}));
+                if (id.empty() || name.empty() || content.empty() || !seenIds.insert(id).second) {
+                    continue;
+                }
+                state.customTemplates.push_back(domain::PromptTemplate{id, name, content, false});
+            }
+        }
+        return state;
+    }
+
+    // Seamless migration from legacy single-file custom_curator.md
+    ec.clear();
+    if (std::filesystem::exists(legacyCustomPromptPath_, ec) && !ec) {
+        auto legacyRes = readTextFile(legacyCustomPromptPath_, "FilePromptTemplateStore");
+        if (legacyRes) {
+            const auto trimmed = domain::CardTextPolicy::trimAsciiWhitespace(*legacyRes);
             if (!trimmed.empty()) {
-                return domain::PromptDocument{trimmed, true};
+                state.customTemplates.push_back(domain::PromptTemplate{
+                    "custom-legacy", "自定义模板（已迁移）", trimmed, false});
+                state.activeId = "custom-legacy";
             }
         }
     }
 
-    auto defaultRes = readTextFile(defaultPromptPath_, "FilePromptTemplateStore");
-    if (!defaultRes) {
-        return Unexpected(defaultRes.error());
-    }
-    const auto trimmedDefault = domain::CardTextPolicy::trimAsciiWhitespace(*defaultRes);
-    if (trimmedDefault.empty()) {
-        return fail(ErrorCode::StorageIoError,
-                    "FilePromptTemplateStore",
-                    "Default curator prompt template is empty");
-    }
-    return domain::PromptDocument{trimmedDefault, false};
+    return state;
 }
 
-Result<domain::PromptDocument> FilePromptTemplateStore::saveCustomPrompt(
-    const std::string& content) {
-    const auto trimmed = domain::CardTextPolicy::trimAsciiWhitespace(content);
-    if (trimmed.empty()) {
-        return fail(ErrorCode::InvalidArgument,
-                    "FilePromptTemplateStore",
-                    "Custom prompt content must not be empty");
-    }
-
-    if (customPromptPath_.has_parent_path()) {
+VoidResult FilePromptTemplateStore::savePersistedStateLocked(const PersistedState& state) const {
+    if (catalogFilePath_.has_parent_path()) {
         std::error_code ec;
-        std::filesystem::create_directories(customPromptPath_.parent_path(), ec);
+        std::filesystem::create_directories(catalogFilePath_.parent_path(), ec);
         if (ec) {
             return fail(ErrorCode::StorageIoError,
                         "FilePromptTemplateStore",
@@ -200,33 +265,286 @@ Result<domain::PromptDocument> FilePromptTemplateStore::saveCustomPrompt(
         }
     }
 
-    std::ofstream out(customPromptPath_, std::ios::out | std::ios::trunc | std::ios::binary);
-    if (!out.is_open()) {
-        return fail(ErrorCode::StorageIoError,
-                    "FilePromptTemplateStore",
-                    "Cannot write custom prompt file: " + customPromptPath_.string());
+    nlohmann::json customArr = nlohmann::json::array();
+    for (const auto& tpl : state.customTemplates) {
+        customArr.push_back(nlohmann::json{
+            {"id", tpl.id},
+            {"name", tpl.name},
+            {"content", tpl.content},
+        });
     }
-    out << trimmed << "\n";
-    out.flush();
-    if (!out.good()) {
-        return fail(ErrorCode::StorageIoError,
-                    "FilePromptTemplateStore",
-                    "Failed flushing custom prompt file");
-    }
-    return domain::PromptDocument{trimmed, true};
-}
 
-Result<domain::PromptDocument> FilePromptTemplateStore::resetToDefault() {
+    const nlohmann::json root = {
+        {"version", 1},
+        {"activeId", state.activeId},
+        {"customTemplates", std::move(customArr)},
+    };
+
+    const auto tmpPath = std::filesystem::path(catalogFilePath_.string() + ".tmp");
+    {
+        std::ofstream out(tmpPath, std::ios::out | std::ios::trunc | std::ios::binary);
+        if (!out.is_open()) {
+            return fail(ErrorCode::StorageIoError,
+                        "FilePromptTemplateStore",
+                        "Cannot write prompt catalog file: " + tmpPath.string());
+        }
+        out << root.dump(2) << "\n";
+        out.flush();
+        if (!out.good()) {
+            return fail(ErrorCode::StorageIoError,
+                        "FilePromptTemplateStore",
+                        "Failed flushing prompt catalog file");
+        }
+    }
+
     std::error_code ec;
-    if (std::filesystem::exists(customPromptPath_, ec)) {
-        std::filesystem::remove(customPromptPath_, ec);
+    std::filesystem::rename(tmpPath, catalogFilePath_, ec);
+    if (ec) {
+        std::error_code rmEc;
+        std::filesystem::remove(catalogFilePath_, rmEc);
+        ec.clear();
+        std::filesystem::rename(tmpPath, catalogFilePath_, ec);
         if (ec) {
             return fail(ErrorCode::StorageIoError,
                         "FilePromptTemplateStore",
-                        "Failed removing custom prompt file: " + ec.message());
+                        "Failed committing prompt catalog file: " + ec.message());
         }
     }
-    return loadPrompt();
+    return VoidResult::ok();
+}
+
+domain::PromptCatalog FilePromptTemplateStore::assembleCatalogLocked(
+    const std::vector<domain::PromptTemplate>& builtins,
+    const PersistedState& state) const {
+    domain::PromptCatalog catalog;
+    catalog.templates.reserve(builtins.size() + state.customTemplates.size());
+    for (const auto& b : builtins) {
+        catalog.templates.push_back(b);
+    }
+    for (const auto& c : state.customTemplates) {
+        catalog.templates.push_back(c);
+    }
+
+    const bool activeExists =
+        std::any_of(catalog.templates.begin(),
+                    catalog.templates.end(),
+                    [&state](const domain::PromptTemplate& t) { return t.id == state.activeId; });
+    catalog.activeId = activeExists ? state.activeId : std::string(kBuiltinPracticalId);
+    return catalog;
+}
+
+Result<domain::PromptCatalog> FilePromptTemplateStore::loadCatalog() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto builtinsRes = loadBuiltinTemplatesLocked();
+    if (!builtinsRes) {
+        return Unexpected(builtinsRes.error());
+    }
+    auto stateRes = loadPersistedStateLocked();
+    if (!stateRes) {
+        return Unexpected(stateRes.error());
+    }
+    return assembleCatalogLocked(*builtinsRes, *stateRes);
+}
+
+Result<domain::PromptTemplate> FilePromptTemplateStore::loadActivePrompt() {
+    auto catalogRes = loadCatalog();
+    if (!catalogRes) {
+        return Unexpected(catalogRes.error());
+    }
+    for (auto& tpl : catalogRes->templates) {
+        if (tpl.id == catalogRes->activeId) {
+            return std::move(tpl);
+        }
+    }
+    return fail(ErrorCode::NotFound,
+                "FilePromptTemplateStore",
+                "Active prompt template not found");
+}
+
+Result<domain::PromptCatalog> FilePromptTemplateStore::selectActiveTemplate(
+    const std::string& id) {
+    const auto trimmedId = domain::CardTextPolicy::trimAsciiWhitespace(id);
+    if (trimmedId.empty()) {
+        return fail(ErrorCode::InvalidArgument,
+                    "FilePromptTemplateStore",
+                    "Template id must not be empty");
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto builtinsRes = loadBuiltinTemplatesLocked();
+    if (!builtinsRes) {
+        return Unexpected(builtinsRes.error());
+    }
+    auto stateRes = loadPersistedStateLocked();
+    if (!stateRes) {
+        return Unexpected(stateRes.error());
+    }
+
+    const bool isBuiltin = std::any_of(builtinsRes->begin(),
+                                       builtinsRes->end(),
+                                       [&trimmedId](const domain::PromptTemplate& t) {
+                                           return t.id == trimmedId;
+                                       });
+    const bool isCustom = std::any_of(stateRes->customTemplates.begin(),
+                                      stateRes->customTemplates.end(),
+                                      [&trimmedId](const domain::PromptTemplate& t) {
+                                          return t.id == trimmedId;
+                                      });
+    if (!isBuiltin && !isCustom) {
+        return fail(ErrorCode::NotFound,
+                    "FilePromptTemplateStore",
+                    "未找到指定的 Prompt 模板: " + trimmedId);
+    }
+
+    stateRes->activeId = trimmedId;
+    if (auto saveRes = savePersistedStateLocked(*stateRes); !saveRes) {
+        return Unexpected(saveRes.error());
+    }
+    return assembleCatalogLocked(*builtinsRes, *stateRes);
+}
+
+Result<domain::PromptCatalog> FilePromptTemplateStore::createCustomTemplate(
+    const std::string& name,
+    const std::string& content,
+    bool setActive) {
+    const auto trimmedName = domain::CardTextPolicy::trimAsciiWhitespace(name);
+    const auto trimmedContent = domain::CardTextPolicy::trimAsciiWhitespace(content);
+    if (trimmedName.empty() || trimmedContent.empty()) {
+        return fail(ErrorCode::InvalidArgument,
+                    "FilePromptTemplateStore",
+                    "模板名称与内容不能为空");
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto builtinsRes = loadBuiltinTemplatesLocked();
+    if (!builtinsRes) {
+        return Unexpected(builtinsRes.error());
+    }
+    auto stateRes = loadPersistedStateLocked();
+    if (!stateRes) {
+        return Unexpected(stateRes.error());
+    }
+
+    if (stateRes->customTemplates.size() >= kMaxCustomTemplates) {
+        return fail(ErrorCode::InvalidArgument,
+                    "FilePromptTemplateStore",
+                    "自定义 Prompt 模板数量已达上限（50 份）");
+    }
+
+    const auto epochMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+    std::string newId;
+    do {
+        newId = "custom-" + std::to_string(epochMs) + "-" + std::to_string(++nextSeq_);
+    } while (std::any_of(stateRes->customTemplates.begin(),
+                         stateRes->customTemplates.end(),
+                         [&newId](const domain::PromptTemplate& t) { return t.id == newId; }));
+
+    stateRes->customTemplates.push_back(
+        domain::PromptTemplate{newId, trimmedName, trimmedContent, false});
+    if (setActive) {
+        stateRes->activeId = newId;
+    }
+
+    if (auto saveRes = savePersistedStateLocked(*stateRes); !saveRes) {
+        return Unexpected(saveRes.error());
+    }
+    return assembleCatalogLocked(*builtinsRes, *stateRes);
+}
+
+Result<domain::PromptCatalog> FilePromptTemplateStore::updateCustomTemplate(
+    const std::string& id,
+    const std::string& name,
+    const std::string& content) {
+    const auto trimmedId = domain::CardTextPolicy::trimAsciiWhitespace(id);
+    const auto trimmedName = domain::CardTextPolicy::trimAsciiWhitespace(name);
+    const auto trimmedContent = domain::CardTextPolicy::trimAsciiWhitespace(content);
+    if (trimmedId.empty() || trimmedName.empty() || trimmedContent.empty()) {
+        return fail(ErrorCode::InvalidArgument,
+                    "FilePromptTemplateStore",
+                    "模板 ID、名称与内容不能为空");
+    }
+    if (trimmedId == kBuiltinPracticalId || trimmedId == kBuiltinDeepId) {
+        return fail(ErrorCode::InvalidArgument,
+                    "FilePromptTemplateStore",
+                    "内置预设模板不可直接覆盖，请新建自定义模板");
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto builtinsRes = loadBuiltinTemplatesLocked();
+    if (!builtinsRes) {
+        return Unexpected(builtinsRes.error());
+    }
+    auto stateRes = loadPersistedStateLocked();
+    if (!stateRes) {
+        return Unexpected(stateRes.error());
+    }
+
+    auto it = std::find_if(stateRes->customTemplates.begin(),
+                           stateRes->customTemplates.end(),
+                           [&trimmedId](const domain::PromptTemplate& t) {
+                               return t.id == trimmedId;
+                           });
+    if (it == stateRes->customTemplates.end()) {
+        return fail(ErrorCode::NotFound,
+                    "FilePromptTemplateStore",
+                    "未找到指定的自定义 Prompt 模板: " + trimmedId);
+    }
+
+    it->name = trimmedName;
+    it->content = trimmedContent;
+
+    if (auto saveRes = savePersistedStateLocked(*stateRes); !saveRes) {
+        return Unexpected(saveRes.error());
+    }
+    return assembleCatalogLocked(*builtinsRes, *stateRes);
+}
+
+Result<domain::PromptCatalog> FilePromptTemplateStore::deleteCustomTemplate(
+    const std::string& id) {
+    const auto trimmedId = domain::CardTextPolicy::trimAsciiWhitespace(id);
+    if (trimmedId.empty()) {
+        return fail(ErrorCode::InvalidArgument,
+                    "FilePromptTemplateStore",
+                    "模板 ID 不能为空");
+    }
+    if (trimmedId == kBuiltinPracticalId || trimmedId == kBuiltinDeepId) {
+        return fail(ErrorCode::InvalidArgument,
+                    "FilePromptTemplateStore",
+                    "内置预设模板不可删除");
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto builtinsRes = loadBuiltinTemplatesLocked();
+    if (!builtinsRes) {
+        return Unexpected(builtinsRes.error());
+    }
+    auto stateRes = loadPersistedStateLocked();
+    if (!stateRes) {
+        return Unexpected(stateRes.error());
+    }
+
+    auto it = std::find_if(stateRes->customTemplates.begin(),
+                           stateRes->customTemplates.end(),
+                           [&trimmedId](const domain::PromptTemplate& t) {
+                               return t.id == trimmedId;
+                           });
+    if (it == stateRes->customTemplates.end()) {
+        return fail(ErrorCode::NotFound,
+                    "FilePromptTemplateStore",
+                    "未找到指定的自定义 Prompt 模板: " + trimmedId);
+    }
+
+    stateRes->customTemplates.erase(it);
+    if (stateRes->activeId == trimmedId) {
+        stateRes->activeId = kBuiltinPracticalId;
+    }
+
+    if (auto saveRes = savePersistedStateLocked(*stateRes); !saveRes) {
+        return Unexpected(saveRes.error());
+    }
+    return assembleCatalogLocked(*builtinsRes, *stateRes);
 }
 
 } // namespace dailycard::persistence

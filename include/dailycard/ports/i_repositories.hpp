@@ -74,9 +74,16 @@ public:
     IPromptStore(const IPromptStore&) = delete;
     IPromptStore& operator=(const IPromptStore&) = delete;
 
-    virtual Result<domain::PromptDocument> loadPrompt() = 0;
-    virtual Result<domain::PromptDocument> saveCustomPrompt(const std::string& content) = 0;
-    virtual Result<domain::PromptDocument> resetToDefault() = 0;
+    virtual Result<domain::PromptCatalog> loadCatalog() = 0;
+    virtual Result<domain::PromptTemplate> loadActivePrompt() = 0;
+    virtual Result<domain::PromptCatalog> selectActiveTemplate(const std::string& id) = 0;
+    virtual Result<domain::PromptCatalog> createCustomTemplate(const std::string& name,
+                                                               const std::string& content,
+                                                               bool setActive) = 0;
+    virtual Result<domain::PromptCatalog> updateCustomTemplate(const std::string& id,
+                                                               const std::string& name,
+                                                               const std::string& content) = 0;
+    virtual Result<domain::PromptCatalog> deleteCustomTemplate(const std::string& id) = 0;
 
 protected:
     IPromptStore() = default;

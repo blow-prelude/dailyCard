@@ -1,11 +1,13 @@
 import seedGroupsJson from '@resources/seed_cards.json';
-import defaultPromptMarkdown from '@resources/prompts/default_curator.md?raw';
+import practicalPromptMarkdown from '@resources/prompts/practical_curator.md?raw';
+import deepPromptMarkdown from '@resources/prompts/default_curator.md?raw';
 import type {
   AppSettingsDto,
   CardDto,
   HistoryItemDto,
   PillVisualState,
-  PromptDto,
+  PromptCatalogDto,
+  PromptTemplateDto,
   RpcMethodMap,
   RpcMethodName,
   ServerEvent,
@@ -27,6 +29,12 @@ interface SeedGroupRaw {
   }>;
 }
 
+interface CustomPromptRecord {
+  id: string;
+  name: string;
+  content: string;
+}
+
 interface PersistedMockState {
   cycleId: string;
   checkedInToday: boolean;
@@ -37,10 +45,13 @@ interface PersistedMockState {
   buffer: CardDto[];
   history: HistoryItemDto[];
   settings: AppSettingsDto;
-  customPrompt: string | null;
+  activePromptId: string;
+  customPrompts: CustomPromptRecord[];
 }
 
 const STORAGE_KEY = 'dailycard_webui_mock_v1';
+const BUILTIN_PRACTICAL_ID = 'builtin-practical';
+const BUILTIN_DEEP_ID = 'builtin-deep';
 
 const STANDBY_CURATED_GROUPS: SeedGroupRaw[] = [
   {
@@ -220,7 +231,8 @@ export class MockBridgeTransport implements IBridgeTransport {
         dailyResetTime: defaultReset,
         theme: 'light'
       },
-      customPrompt: null
+      activePromptId: BUILTIN_PRACTICAL_ID,
+      customPrompts: []
     };
   }
 
@@ -228,9 +240,30 @@ export class MockBridgeTransport implements IBridgeTransport {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw) as PersistedMockState;
+        const parsed = JSON.parse(raw) as Partial<PersistedMockState> & {
+          customPrompt?: string | null;
+        };
         if (Array.isArray(parsed.buffer) && parsed.settings) {
-          return parsed;
+          let customPrompts = Array.isArray(parsed.customPrompts) ? parsed.customPrompts : [];
+          let activePromptId =
+            typeof parsed.activePromptId === 'string' && parsed.activePromptId
+              ? parsed.activePromptId
+              : BUILTIN_PRACTICAL_ID;
+          if (!Array.isArray(parsed.customPrompts) && parsed.customPrompt?.trim()) {
+            customPrompts = [
+              {
+                id: 'custom-legacy',
+                name: '自定义模板（已迁移）',
+                content: parsed.customPrompt.trim()
+              }
+            ];
+            activePromptId = 'custom-legacy';
+          }
+          return {
+            ...(parsed as PersistedMockState),
+            activePromptId,
+            customPrompts
+          };
         }
       }
     } catch {
@@ -239,6 +272,49 @@ export class MockBridgeTransport implements IBridgeTransport {
     const fresh = this.createFreshState();
     this.persist(fresh, false);
     return fresh;
+  }
+
+  private buildPromptCatalog(): PromptCatalogDto {
+    const builtins: PromptTemplateDto[] = [
+      {
+        id: BUILTIN_PRACTICAL_ID,
+        name: '工程实战进阶（初中级实用）',
+        content: practicalPromptMarkdown.trim(),
+        isBuiltin: true
+      },
+      {
+        id: BUILTIN_DEEP_ID,
+        name: '底层深水区追问（中高阶面试）',
+        content: deepPromptMarkdown.trim(),
+        isBuiltin: true
+      }
+    ];
+    const customs: PromptTemplateDto[] = this.state.customPrompts.map((c) => ({
+      id: c.id,
+      name: c.name,
+      content: c.content,
+      isBuiltin: false
+    }));
+    const templates = [...builtins, ...customs];
+    const activeExists = templates.some((t) => t.id === this.state.activePromptId);
+    return {
+      activeId: activeExists ? this.state.activePromptId : BUILTIN_PRACTICAL_ID,
+      templates
+    };
+  }
+
+  private validateMockPromptInput(rawName: string, rawContent: string): { name: string; content: string } {
+    const name = rawName.trim();
+    const content = rawContent.trim();
+    const nameLen = Array.from(name).length;
+    const contentLen = Array.from(content).length;
+    if (nameLen < 1 || nameLen > 40) {
+      throw new Error('模板名称长度需在 1～40 个字符之间');
+    }
+    if (contentLen < 50 || contentLen > 8000) {
+      throw new Error('Prompt 模板内容长度需在 50～8000 个字符之间');
+    }
+    return { name, content };
   }
 
   private persist(next: PersistedMockState = this.state, broadcast = true): void {
@@ -440,33 +516,70 @@ export class MockBridgeTransport implements IBridgeTransport {
         } as RpcMethodMap[M]['result'];
       }
 
-      case 'prompt.get': {
-        const dto: PromptDto = {
-          content: this.state.customPrompt ?? defaultPromptMarkdown.trim(),
-          isCustom: this.state.customPrompt !== null
-        };
-        return dto as RpcMethodMap[M]['result'];
+      case 'prompt.getCatalog':
+        return this.buildPromptCatalog() as RpcMethodMap[M]['result'];
+
+      case 'prompt.select': {
+        const p = params as RpcMethodMap['prompt.select']['params'];
+        const trimmedId = p.id.trim();
+        const catalog = this.buildPromptCatalog();
+        if (!catalog.templates.some((t) => t.id === trimmedId)) {
+          throw new Error(`未找到指定的 Prompt 模板: ${trimmedId}`);
+        }
+        this.state.activePromptId = trimmedId;
+        this.persist();
+        return this.buildPromptCatalog() as RpcMethodMap[M]['result'];
       }
 
-      case 'prompt.save': {
-        const p = params as RpcMethodMap['prompt.save']['params'];
-        const trimmed = p.content.trim();
-        this.state.customPrompt =
-          trimmed === defaultPromptMarkdown.trim() ? null : trimmed;
+      case 'prompt.create': {
+        const p = params as RpcMethodMap['prompt.create']['params'];
+        const { name, content } = this.validateMockPromptInput(p.name, p.content);
+        if (this.state.customPrompts.length >= 50) {
+          throw new Error('自定义 Prompt 模板数量已达上限（50 份）');
+        }
+        const newId = `custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        this.state.customPrompts.push({ id: newId, name, content });
+        if (p.setActive !== false) {
+          this.state.activePromptId = newId;
+        }
         this.persist();
-        return {
-          content: this.state.customPrompt ?? defaultPromptMarkdown.trim(),
-          isCustom: this.state.customPrompt !== null
-        } as RpcMethodMap[M]['result'];
+        return this.buildPromptCatalog() as RpcMethodMap[M]['result'];
       }
 
-      case 'prompt.resetDefault':
-        this.state.customPrompt = null;
+      case 'prompt.update': {
+        const p = params as RpcMethodMap['prompt.update']['params'];
+        const trimmedId = p.id.trim();
+        if (trimmedId === BUILTIN_PRACTICAL_ID || trimmedId === BUILTIN_DEEP_ID) {
+          throw new Error('内置预设模板不可直接覆盖，请新建自定义模板');
+        }
+        const { name, content } = this.validateMockPromptInput(p.name, p.content);
+        const target = this.state.customPrompts.find((c) => c.id === trimmedId);
+        if (!target) {
+          throw new Error(`未找到指定的自定义 Prompt 模板: ${trimmedId}`);
+        }
+        target.name = name;
+        target.content = content;
         this.persist();
-        return {
-          content: defaultPromptMarkdown.trim(),
-          isCustom: false
-        } as RpcMethodMap[M]['result'];
+        return this.buildPromptCatalog() as RpcMethodMap[M]['result'];
+      }
+
+      case 'prompt.delete': {
+        const p = params as RpcMethodMap['prompt.delete']['params'];
+        const trimmedId = p.id.trim();
+        if (trimmedId === BUILTIN_PRACTICAL_ID || trimmedId === BUILTIN_DEEP_ID) {
+          throw new Error('内置预设模板不可删除');
+        }
+        const idx = this.state.customPrompts.findIndex((c) => c.id === trimmedId);
+        if (idx < 0) {
+          throw new Error(`未找到指定的自定义 Prompt 模板: ${trimmedId}`);
+        }
+        this.state.customPrompts.splice(idx, 1);
+        if (this.state.activePromptId === trimmedId) {
+          this.state.activePromptId = BUILTIN_PRACTICAL_ID;
+        }
+        this.persist();
+        return this.buildPromptCatalog() as RpcMethodMap[M]['result'];
+      }
 
       case 'history.list': {
         const p = params as RpcMethodMap['history.list']['params'];

@@ -5,6 +5,7 @@
 #include "persistence/sqlite_repositories.hpp"
 
 #include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 
 namespace dailycard::persistence::testing {
@@ -121,29 +122,88 @@ TEST(PersistenceTest, SeparatesDomainSettingsFromShellPixelPreferencesAndManages
     EXPECT_EQ(loadedPrefs->pillOffsetTop, 96);
     EXPECT_TRUE(loadedPrefs->minimizedToTray);
 
-    // Prompt store override and reset
+    // Multi-template prompt catalog: built-ins, custom CRUD, active fallback, and legacy migration
     const std::filesystem::path resourceDir(DAILYCARD_SOURCE_RESOURCE_DIR);
     const auto tmpDir =
         std::filesystem::temp_directory_path() / "dailycard_prompt_store_test";
     std::filesystem::remove_all(tmpDir);
 
-    FilePromptTemplateStore promptStore(
-        resourceDir / "prompts" / "default_curator.md",
-        tmpDir / "custom_curator.md");
+    FilePromptTemplateStore promptStore(resourceDir / "prompts", tmpDir);
 
-    auto defDoc = promptStore.loadPrompt();
-    ASSERT_TRUE(defDoc.has_value());
-    EXPECT_FALSE(defDoc->isCustom);
-    EXPECT_FALSE(defDoc->content.empty());
+    auto initCat = promptStore.loadCatalog();
+    ASSERT_TRUE(initCat.has_value()) << initCat.error().message;
+    ASSERT_EQ(initCat->templates.size(), 2U);
+    EXPECT_EQ(initCat->activeId, FilePromptTemplateStore::kBuiltinPracticalId);
+    EXPECT_EQ(initCat->templates[0].id, FilePromptTemplateStore::kBuiltinPracticalId);
+    EXPECT_TRUE(initCat->templates[0].isBuiltin);
+    EXPECT_EQ(initCat->templates[1].id, FilePromptTemplateStore::kBuiltinDeepId);
+    EXPECT_TRUE(initCat->templates[1].isBuiltin);
 
-    auto savedDoc = promptStore.saveCustomPrompt("自定义系统提示词内容，专门考察 Linux 内存管理与页表隔离。");
-    ASSERT_TRUE(savedDoc.has_value());
-    EXPECT_TRUE(savedDoc->isCustom);
+    auto activePractical = promptStore.loadActivePrompt();
+    ASSERT_TRUE(activePractical.has_value());
+    EXPECT_EQ(activePractical->id, FilePromptTemplateStore::kBuiltinPracticalId);
 
-    auto resetDoc = promptStore.resetToDefault();
-    ASSERT_TRUE(resetDoc.has_value());
-    EXPECT_FALSE(resetDoc->isCustom);
-    EXPECT_EQ(resetDoc->content, defDoc->content);
+    // Switch active template to deep-dive built-in
+    auto switchedDeep =
+        promptStore.selectActiveTemplate(FilePromptTemplateStore::kBuiltinDeepId);
+    ASSERT_TRUE(switchedDeep.has_value());
+    EXPECT_EQ(switchedDeep->activeId, FilePromptTemplateStore::kBuiltinDeepId);
+    EXPECT_EQ(promptStore.loadActivePrompt()->id, FilePromptTemplateStore::kBuiltinDeepId);
+
+    // Built-in templates MUST reject direct overwrite or deletion
+    EXPECT_EQ(promptStore
+                  .updateCustomTemplate(
+                      FilePromptTemplateStore::kBuiltinPracticalId, "篡改内置", "内容")
+                  .error()
+                  .code,
+              ErrorCode::InvalidArgument);
+    EXPECT_EQ(
+        promptStore.deleteCustomTemplate(FilePromptTemplateStore::kBuiltinDeepId).error().code,
+        ErrorCode::InvalidArgument);
+
+    // Create custom template and activate it
+    auto afterCreate = promptStore.createCustomTemplate(
+        "Linux 网络排障专项",
+        "你是一位资深网络研发工程师，专门剖析 TCP 状态机、全连接队列、epoll 与抓包排障细节。",
+        true);
+    ASSERT_TRUE(afterCreate.has_value());
+    ASSERT_EQ(afterCreate->templates.size(), 3U);
+    const std::string customId = afterCreate->templates[2].id;
+    EXPECT_FALSE(afterCreate->templates[2].isBuiltin);
+    EXPECT_EQ(afterCreate->activeId, customId);
+
+    // Update custom template and verify persistence across store re-instantiation
+    auto afterUpdate = promptStore.updateCustomTemplate(
+        customId,
+        "Linux 网络与 IO 专项",
+        "更新后的自定义系统提示词内容，专门考察 Linux 网络套接字状态与 IO 多路复用实战。");
+    ASSERT_TRUE(afterUpdate.has_value());
+
+    FilePromptTemplateStore reloadedStore(resourceDir / "prompts", tmpDir);
+    auto reloadedActive = reloadedStore.loadActivePrompt();
+    ASSERT_TRUE(reloadedActive.has_value());
+    EXPECT_EQ(reloadedActive->id, customId);
+    EXPECT_EQ(reloadedActive->name, "Linux 网络与 IO 专项");
+
+    // Deleting the active custom template MUST fall back to default practical built-in
+    auto afterDelete = reloadedStore.deleteCustomTemplate(customId);
+    ASSERT_TRUE(afterDelete.has_value());
+    EXPECT_EQ(afterDelete->templates.size(), 2U);
+    EXPECT_EQ(afterDelete->activeId, FilePromptTemplateStore::kBuiltinPracticalId);
+
+    // Verify seamless migration from legacy single-file custom_curator.md
+    const auto legacyDir = tmpDir / "legacy_cfg";
+    std::filesystem::create_directories(legacyDir);
+    {
+        std::ofstream out(legacyDir / "custom_curator.md", std::ios::binary);
+        out << "旧版遗留的自定义系统提示词内容，在升级多模板后应当自动迁移并保持激活状态。\n";
+    }
+    FilePromptTemplateStore migratedStore(resourceDir / "prompts", legacyDir);
+    auto migratedCat = migratedStore.loadCatalog();
+    ASSERT_TRUE(migratedCat.has_value());
+    ASSERT_EQ(migratedCat->templates.size(), 3U);
+    EXPECT_EQ(migratedCat->activeId, "custom-legacy");
+    EXPECT_FALSE(migratedCat->templates[2].isBuiltin);
 
     std::filesystem::remove_all(tmpDir);
 }

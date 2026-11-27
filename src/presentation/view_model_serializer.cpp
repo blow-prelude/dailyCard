@@ -169,10 +169,19 @@ Result<domain::AppSettings> fromJsonAppSettings(const nlohmann::json& j) {
     return out;
 }
 
-nlohmann::json toJsonPrompt(const domain::PromptDocument& doc) {
+nlohmann::json toJsonPromptCatalog(const domain::PromptCatalog& catalog) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& tpl : catalog.templates) {
+        arr.push_back(nlohmann::json{
+            {"id", tpl.id},
+            {"name", tpl.name},
+            {"content", tpl.content},
+            {"isBuiltin", tpl.isBuiltin}
+        });
+    }
     return nlohmann::json{
-        {"content", doc.content},
-        {"isCustom", doc.isCustom}
+        {"activeId", catalog.activeId},
+        {"templates", std::move(arr)}
     };
 }
 

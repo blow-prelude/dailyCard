@@ -42,9 +42,16 @@ export interface AppSettingsDto {
   theme: ThemeMode;
 }
 
-export interface PromptDto {
+export interface PromptTemplateDto {
+  id: string;
+  name: string;
   content: string;
-  isCustom: boolean;
+  isBuiltin: boolean;
+}
+
+export interface PromptCatalogDto {
+  activeId: string;
+  templates: PromptTemplateDto[];
 }
 
 export interface HistoryItemDto {
@@ -117,17 +124,25 @@ export interface RpcMethodMap {
     params: { baseUrl: string; apiKey: string; model: string };
     result: ConnectionTestResult;
   };
-  'prompt.get': {
+  'prompt.getCatalog': {
     params: Record<string, never>;
-    result: PromptDto;
+    result: PromptCatalogDto;
   };
-  'prompt.save': {
-    params: { content: string };
-    result: PromptDto;
+  'prompt.select': {
+    params: { id: string };
+    result: PromptCatalogDto;
   };
-  'prompt.resetDefault': {
-    params: Record<string, never>;
-    result: PromptDto;
+  'prompt.create': {
+    params: { name: string; content: string; setActive?: boolean };
+    result: PromptCatalogDto;
+  };
+  'prompt.update': {
+    params: { id: string; name: string; content: string };
+    result: PromptCatalogDto;
+  };
+  'prompt.delete': {
+    params: { id: string };
+    result: PromptCatalogDto;
   };
   'history.list': {
     params: { query?: string; domain?: string; reason?: string };

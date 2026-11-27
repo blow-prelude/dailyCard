@@ -681,38 +681,102 @@ Result<ConnectionTestReport> SettingsService::testConnection(const LlmConfig& ra
 
 // --- PromptService ---
 
+namespace {
+
+struct CleanTemplateInput {
+    std::string name;
+    std::string content;
+};
+
+Result<CleanTemplateInput> validateTemplateInput(const std::string& rawName,
+                                                 const std::string& rawContent) {
+    const auto trimmedName = CardTextPolicy::trimAsciiWhitespace(rawName);
+    const auto trimmedContent = CardTextPolicy::trimAsciiWhitespace(rawContent);
+
+    const auto nameCp = CardTextPolicy::countUtf8CodePoints(trimmedName);
+    const auto contentCp = CardTextPolicy::countUtf8CodePoints(trimmedContent);
+    if (!nameCp.has_value() || !contentCp.has_value()) {
+        return fail(ErrorCode::InvalidArgument,
+                    "PromptService",
+                    "Prompt 模板名称或正文包含非法 UTF-8 字符");
+    }
+    if (*nameCp == 0U || *nameCp > PromptService::kMaxPromptNameCodePoints) {
+        return fail(ErrorCode::InvalidArgument,
+                    "PromptService",
+                    "模板名称长度需在 1～40 个字符之间");
+    }
+    if (*contentCp < PromptService::kMinPromptCodePoints ||
+        *contentCp > PromptService::kMaxPromptCodePoints) {
+        return fail(ErrorCode::InvalidArgument,
+                    "PromptService",
+                    "Prompt 模板内容长度需在 50～8000 个字符之间");
+    }
+    return CleanTemplateInput{trimmedName, trimmedContent};
+}
+
+} // namespace
+
 PromptService::PromptService(std::shared_ptr<ports::IPromptStore> promptStore,
                              std::shared_ptr<DailyCardService> dailyCardService)
     : promptStore_(std::move(promptStore)),
       dailyCardService_(std::move(dailyCardService)) {}
 
-Result<PromptDocument> PromptService::getPrompt() const {
-    return promptStore_->loadPrompt();
+Result<PromptCatalog> PromptService::getCatalog() const {
+    return promptStore_->loadCatalog();
 }
 
-Result<PromptDocument> PromptService::savePrompt(const std::string& content) {
-    const auto trimmed = CardTextPolicy::trimAsciiWhitespace(content);
-    const auto cpCount = CardTextPolicy::countUtf8CodePoints(trimmed);
-    if (!cpCount.has_value()) {
-        return fail(ErrorCode::InvalidArgument,
-                    "PromptService",
-                    "Prompt contains invalid UTF-8");
+Result<PromptCatalog> PromptService::selectTemplate(const std::string& id) {
+    const auto trimmedId = CardTextPolicy::trimAsciiWhitespace(id);
+    if (trimmedId.empty()) {
+        return fail(ErrorCode::InvalidArgument, "PromptService", "模板 ID 不能为空");
     }
-    if (*cpCount < kMinPromptCodePoints || *cpCount > kMaxPromptCodePoints) {
-        return fail(ErrorCode::InvalidArgument,
-                    "PromptService",
-                    "Custom prompt length must be within [50, 8000] characters");
-    }
-
-    auto res = promptStore_->saveCustomPrompt(trimmed);
+    auto res = promptStore_->selectActiveTemplate(trimmedId);
     if (res && dailyCardService_ != nullptr) {
         dailyCardService_->checkLowWatermark();
     }
     return res;
 }
 
-Result<PromptDocument> PromptService::resetDefaultPrompt() {
-    auto res = promptStore_->resetToDefault();
+Result<PromptCatalog> PromptService::createTemplate(const std::string& name,
+                                                    const std::string& content,
+                                                    bool setActive) {
+    auto validRes = validateTemplateInput(name, content);
+    if (!validRes) {
+        return Unexpected(validRes.error());
+    }
+    auto res =
+        promptStore_->createCustomTemplate(validRes->name, validRes->content, setActive);
+    if (res && setActive && dailyCardService_ != nullptr) {
+        dailyCardService_->checkLowWatermark();
+    }
+    return res;
+}
+
+Result<PromptCatalog> PromptService::updateTemplate(const std::string& id,
+                                                    const std::string& name,
+                                                    const std::string& content) {
+    const auto trimmedId = CardTextPolicy::trimAsciiWhitespace(id);
+    if (trimmedId.empty()) {
+        return fail(ErrorCode::InvalidArgument, "PromptService", "模板 ID 不能为空");
+    }
+    auto validRes = validateTemplateInput(name, content);
+    if (!validRes) {
+        return Unexpected(validRes.error());
+    }
+    auto res =
+        promptStore_->updateCustomTemplate(trimmedId, validRes->name, validRes->content);
+    if (res && dailyCardService_ != nullptr) {
+        dailyCardService_->checkLowWatermark();
+    }
+    return res;
+}
+
+Result<PromptCatalog> PromptService::deleteTemplate(const std::string& id) {
+    const auto trimmedId = CardTextPolicy::trimAsciiWhitespace(id);
+    if (trimmedId.empty()) {
+        return fail(ErrorCode::InvalidArgument, "PromptService", "模板 ID 不能为空");
+    }
+    auto res = promptStore_->deleteCustomTemplate(trimmedId);
     if (res && dailyCardService_ != nullptr) {
         dailyCardService_->checkLowWatermark();
     }

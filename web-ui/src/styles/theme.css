@@ -1,0 +1,154 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+[data-theme='light'] {
+  --dc-paper: #faf6ee;
+  --dc-paper-subtle: #f2ece1;
+  --dc-paper-elevated: #fffdf8;
+  --dc-border: #e4dac8;
+  --dc-border-strong: #d3c5ae;
+  --dc-ink: #2c2621;
+  --dc-ink-muted: #7d7266;
+  --dc-ink-faint: #a69b8e;
+  --dc-accent: #8c5a3c;
+  --dc-accent-hover: #774a30;
+  --dc-accent-fg: #fffdf9;
+  --dc-accent-soft: rgba(140, 90, 60, 0.11);
+  --dc-amber: #d9822b;
+  --dc-sage: #5b8a72;
+  --dc-danger: #b8544b;
+  --dc-code-bg: #efe8da;
+  --dc-shadow-pill: 0 4px 14px rgba(44, 38, 33, 0.11), 0 1px 3px rgba(44, 38, 33, 0.07);
+  --dc-shadow-card: 0 12px 30px rgba(44, 38, 33, 0.13), 0 2px 6px rgba(44, 38, 33, 0.06);
+  --dc-workbench-bg: #ede6da;
+  --dc-workbench-dot: rgba(125, 114, 102, 0.24);
+}
+
+[data-theme='dark'] {
+  --dc-paper: #24211e;
+  --dc-paper-subtle: #2e2a26;
+  --dc-paper-elevated: #2a2622;
+  --dc-border: #3d3731;
+  --dc-border-strong: #524a42;
+  --dc-ink: #ede6dc;
+  --dc-ink-muted: #9e9488;
+  --dc-ink-faint: #70685f;
+  --dc-accent: #c88d65;
+  --dc-accent-hover: #d69c75;
+  --dc-accent-fg: #1c1917;
+  --dc-accent-soft: rgba(200, 141, 101, 0.16);
+  --dc-amber: #e59a46;
+  --dc-sage: #6fa388;
+  --dc-danger: #d9736a;
+  --dc-code-bg: #342f2a;
+  --dc-shadow-pill: 0 4px 14px rgba(0, 0, 0, 0.36), 0 1px 3px rgba(0, 0, 0, 0.24);
+  --dc-shadow-card: 0 14px 34px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.28);
+  --dc-workbench-bg: #181614;
+  --dc-workbench-dot: rgba(158, 148, 136, 0.16);
+}
+
+html,
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans CJK SC',
+    'Microsoft YaHei', system-ui, sans-serif;
+  color: var(--dc-ink);
+  background: transparent;
+  -webkit-font-smoothing: antialiased;
+}
+
+body.surface-transparent {
+  background: transparent !important;
+  overflow: hidden;
+  user-select: none;
+}
+
+.dc-ease {
+  transition: all 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.dc-pill-shadow {
+  box-shadow: var(--dc-shadow-pill);
+}
+
+.dc-card-shadow {
+  box-shadow: var(--dc-shadow-card);
+}
+
+/* Dimmed state when today's check-in is completed */
+.dc-pill-dimmed {
+  opacity: 0.45;
+  filter: saturate(0.62);
+}
+
+.dc-pill-dimmed:hover {
+  opacity: 0.95;
+  filter: saturate(1);
+}
+
+/* Soft breathing dot for unchecked / background replenish */
+@keyframes dc-breathe {
+  0%,
+  100% {
+    opacity: 0.95;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.48;
+    transform: scale(0.88);
+  }
+}
+
+.dc-dot-breathe {
+  animation: dc-breathe 2.8s ease-in-out infinite;
+}
+
+/* Card content swap animation */
+@keyframes dc-card-enter {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.dc-card-enter {
+  animation: dc-card-enter 210ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.dc-code {
+  display: inline;
+  padding: 1px 5px;
+  margin: 0 1px;
+  border-radius: 5px;
+  background-color: var(--dc-code-bg);
+  color: var(--dc-ink);
+  font-family: 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas,
+    monospace;
+  font-size: 0.9em;
+}
+
+.dc-workbench-canvas {
+  background-color: var(--dc-workbench-bg);
+  background-image: radial-gradient(var(--dc-workbench-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* Cozy thin scrollbars for Settings & History panels */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--dc-border-strong);
+  border-radius: 9999px;
+}

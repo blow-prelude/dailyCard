@@ -6,7 +6,7 @@
 
 | 子模块归属 | 目录路径 | 单一职责边界 | 严禁越界行为 |
 | :--- | :--- | :--- | :--- |
-| **公共基础契约** | `include/dailycard/common/` | 定义统一结果类型 `Result<T>`、错误枚举 `ErrorCode`、取消令牌 `CancelToken`、抽象时钟 `IClock` | 除统一结果库 `tl::expected` 外，严禁引入任何第三方库或 OS 头文件；不含任何业务逻辑 |
+| **公共基础契约** | `include/dailycard/common/` | 定义零三方头文件的统一结果类型 `Result<T>` / `VoidResult`、错误枚举 `ErrorCode`、取消令牌 `CancelToken`、抽象时钟 `IClock` | **严禁 `#include` 任何第三方库头文件或 OS 原生头文件**；不含任何业务逻辑 |
 | **通用设施契约** | `include/dailycard/pal/`<br/>*(通用子集)* | 定义 `IHttpClient`、`ILogger`、`ITaskScheduler` 纯虚接口及纯值传输结构体 | 严禁暴露 `cpr`、`curl`、`spdlog` 等底层实现类型 |
 | **通用设施实现** | `src/infra/` | 封装 `libcpr/cpr`、`spdlog`、标准库工作线程池与周期定时器，将第三方异常收敛转化为 `Result<T>` | 严禁感知知识卡片、打卡状态机、Anthropic 报文或 SQL 表结构 |
 
@@ -16,28 +16,24 @@
 
 ### 2.1 统一结果类型与错误域（`common/result.hpp`）
 
-遵循项目公约「在接口入口做边界校验、禁止第三方异常穿透接口」规范，采用 `tl::expected` 作为全项目唯一的统一结果类型封装：
-
-<a id="review-result-contract"></a>
-
-> **评审意见（P1，待处理）｜统一结果类型与公开头文件约束**
->
-> `common/result.hpp` 直接包含 `<tl/expected.hpp>`，领域服务和仓储端口都会间接引入它。若 `dc_contracts` 不传递依赖，相关目标缺少头文件搜索路径。若传递依赖，则违反公约对公开契约和 L3 禁用第三方头文件的要求。请确定符合公约的结果类型，统一修订公开头文件、领域契约和 CMake 依赖。[项目公约 §3](../../AGENTS.md#3-架构分层与模块解耦规范)
+遵循项目公约 §3.1/§3.2「`include/dailycard/` 公开契约头文件与 L3 领域层零第三方库头文件」及 §4.2「禁止第三方异常跨越模块接口穿透」规范，`common/result.hpp` **仅基于 C++17 标准库 `std::variant` 实现值语义 `Result<T>` 与 `VoidResult`**，使 `dc_contracts` 与 `dc_domain` 彻底保持零第三方头文件依赖：
 
 ```cpp
 #pragma once
+#include <cassert>
 #include <string>
-#include <tl/expected.hpp>
+#include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace dailycard {
 
 enum class ErrorCode {
     Ok = 0,
     // 通用与入参校验错误
-    InvalidArgument,         // 接口边界入参校验不合法（如空 ID、非法时间格式、非法 URL）
+    InvalidArgument,         // 接口边界入参校验不合法（如空 ID、非法时间格式、非 HTTPS 凭据地址）
     NotFound,                // 请求的卡片、周期或配置项不存在
-    Cancelled,               // 协作式取消令牌已触发（如应用退出或主动中断）
+    Cancelled,               // 协作式取消令牌已触发（如应用退出或窗口关闭中断）
 
     // L4 持久化边界错误
     StorageIoError,          // SQLite 读写失败、文件 I/O 异常或权限不足
@@ -52,11 +48,33 @@ enum class ErrorCode {
     LlmAuthFailed,           // Anthropic 401/403 鉴权失败或 Key 无效
     LlmRateLimited,          // Anthropic 429 速率或配额受限
     LlmProtocolError,        // LLM 响应缺失预期 Tool Use 结构或 JSON 语法损坏
-    ContentValidationFailed, // 生成内容违背 3x3 结构、超 200 字上限或命中去重黑名单
+    ContentValidationFailed, // 生成内容违背 3x3 结构、字数上限、来源白名单或命中去重黑名单
 
     // L7 平台宿主错误
     PlatformError            // 原生窗口、WebView 或系统托盘调用失败
 };
+
+inline const char* errorCodeName(ErrorCode code) noexcept {
+    switch (code) {
+        case ErrorCode::Ok: return "Ok";
+        case ErrorCode::InvalidArgument: return "InvalidArgument";
+        case ErrorCode::NotFound: return "NotFound";
+        case ErrorCode::Cancelled: return "Cancelled";
+        case ErrorCode::StorageIoError: return "StorageIoError";
+        case ErrorCode::SchemaMigrationFailed: return "SchemaMigrationFailed";
+        case ErrorCode::SeedDataCorrupted: return "SeedDataCorrupted";
+        case ErrorCode::NetworkUnreachable: return "NetworkUnreachable";
+        case ErrorCode::HttpStatusError: return "HttpStatusError";
+        case ErrorCode::SearchEmptyResult: return "SearchEmptyResult";
+        case ErrorCode::ExtractionFailed: return "ExtractionFailed";
+        case ErrorCode::LlmAuthFailed: return "LlmAuthFailed";
+        case ErrorCode::LlmRateLimited: return "LlmRateLimited";
+        case ErrorCode::LlmProtocolError: return "LlmProtocolError";
+        case ErrorCode::ContentValidationFailed: return "ContentValidationFailed";
+        case ErrorCode::PlatformError: return "PlatformError";
+    }
+    return "UnknownError";
+}
 
 struct Error {
     ErrorCode code{ErrorCode::Ok};
@@ -69,18 +87,90 @@ struct Error {
     }
 };
 
-template <typename T>
-using Result = tl::expected<T, Error>;
+struct Unexpected {
+    Error error;
+    explicit Unexpected(Error err) : error(std::move(err)) {}
+};
 
-using VoidResult = tl::expected<void, Error>;
-
-inline tl::unexpected<Error> fail(ErrorCode code,
-                                  std::string component,
-                                  std::string message,
-                                  int rawCode = 0) {
-    return tl::unexpected<Error>(
-        Error::make(code, std::move(component), std::move(message), rawCode));
+inline Unexpected fail(ErrorCode code,
+                       std::string component,
+                       std::string message,
+                       int rawCode = 0) {
+    return Unexpected(Error::make(code, std::move(component), std::move(message), rawCode));
 }
+
+template <typename T>
+class Result {
+    static_assert(!std::is_same_v<T, Error>, "T must not be Error");
+    static_assert(!std::is_same_v<T, Unexpected>, "T must not be Unexpected");
+
+public:
+    Result(const T& val) : storage_(std::in_place_index<0>, val) {}
+    Result(T&& val) noexcept(std::is_nothrow_move_constructible_v<T>)
+        : storage_(std::in_place_index<0>, std::move(val)) {}
+    Result(const Unexpected& unexp) : storage_(std::in_place_index<1>, unexp.error) {}
+    Result(Unexpected&& unexp) noexcept : storage_(std::in_place_index<1>, std::move(unexp.error)) {}
+
+    bool has_value() const noexcept { return storage_.index() == 0; }
+    explicit operator bool() const noexcept { return has_value(); }
+
+    T& value() & {
+        assert(has_value());
+        return std::get<0>(storage_);
+    }
+    const T& value() const& {
+        assert(has_value());
+        return std::get<0>(storage_);
+    }
+    T&& value() && {
+        assert(has_value());
+        return std::get<0>(std::move(storage_));
+    }
+
+    T& operator*() & { return value(); }
+    const T& operator*() const& { return value(); }
+    T* operator->() { return &value(); }
+    const T* operator->() const { return &value(); }
+
+    Error& error() & {
+        assert(!has_value());
+        return std::get<1>(storage_);
+    }
+    const Error& error() const& {
+        assert(!has_value());
+        return std::get<1>(storage_);
+    }
+
+private:
+    std::variant<T, Error> storage_;
+};
+
+template <>
+class Result<void> {
+public:
+    Result() noexcept : storage_(std::in_place_index<0>, std::monostate{}) {}
+    Result(const Unexpected& unexp) : storage_(std::in_place_index<1>, unexp.error) {}
+    Result(Unexpected&& unexp) noexcept : storage_(std::in_place_index<1>, std::move(unexp.error)) {}
+
+    static Result<void> ok() noexcept { return Result<void>{}; }
+
+    bool has_value() const noexcept { return storage_.index() == 0; }
+    explicit operator bool() const noexcept { return has_value(); }
+
+    Error& error() & {
+        assert(!has_value());
+        return std::get<1>(storage_);
+    }
+    const Error& error() const& {
+        assert(!has_value());
+        return std::get<1>(storage_);
+    }
+
+private:
+    std::variant<std::monostate, Error> storage_;
+};
+
+using VoidResult = Result<void>;
 
 } // namespace dailycard
 ```
@@ -89,27 +179,43 @@ inline tl::unexpected<Error> fail(ErrorCode code,
 
 ### 2.2 协作式取消令牌（`common/cancel_token.hpp`）
 
-用于主程序退出或请求超时时，无锁、安全地通知后台网页抓取与 LLM 合成线程提前终止：
+用于主程序退出、请求超时或窗口表面销毁时，无锁、安全地通知后台网页抓取、连通性测试与 LLM 合成线程提前终止；支持组合父级全局取消令牌与局部表面取消令牌：
 
 ```cpp
 #pragma once
 #include <atomic>
 #include <memory>
+#include <vector>
 
 namespace dailycard {
 
 class CancelToken {
 public:
     CancelToken() = default;
-    explicit CancelToken(std::shared_ptr<const std::atomic<bool>> flag) noexcept
-        : flag_(std::move(flag)) {}
+    explicit CancelToken(std::shared_ptr<const std::atomic<bool>> flag) noexcept {
+        if (flag != nullptr) {
+            flags_.push_back(std::move(flag));
+        }
+    }
+
+    static CancelToken combine(const CancelToken& a, const CancelToken& b) {
+        CancelToken out;
+        out.flags_ = a.flags_;
+        out.flags_.insert(out.flags_.end(), b.flags_.begin(), b.flags_.end());
+        return out;
+    }
 
     bool isCancelled() const noexcept {
-        return flag_ != nullptr && flag_->load(std::memory_order_acquire);
+        for (const auto& flag : flags_) {
+            if (flag != nullptr && flag->load(std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
     }
 
 private:
-    std::shared_ptr<const std::atomic<bool>> flag_;
+    std::vector<std::shared_ptr<const std::atomic<bool>>> flags_;
 };
 
 class CancelSource {
@@ -267,7 +373,11 @@ public:
     // 投递一次性后台异步任务（由固定容量工作线程池执行）
     virtual void postBackground(std::function<void()> task) = 0;
 
-    // 注册周期性后台唤醒任务（用于每 15 秒巡检一次每日 13:30 打卡重置状态）
+    // 注册延迟单次后台任务（用于胶囊拖拽 500ms 防抖保存等）
+    virtual TimerTaskId scheduleAfter(std::chrono::milliseconds delay,
+                                      std::function<void()> task) = 0;
+
+    // 注册周期性后台唤醒任务（用于每 15 秒巡检一次每日打卡重置状态）
     virtual TimerTaskId scheduleEvery(std::chrono::milliseconds interval,
                                       std::function<void()> task) = 0;
 
@@ -290,13 +400,13 @@ protected:
 ### 4.1 `CprHttpClient`（基于 `libcpr/cpr`）
 1. **入口边界校验**：
    - 校验 `request.url` 非空且以 `http://` 或 `https://` 开头，否则直接返回 `fail(ErrorCode::InvalidArgument, ...)`；
-   - 校验 `request.method` 属于支持集合（`GET` / `POST`），校验超时参数 `> 0`。
+   - 校验 `request.method` 属于支持集合（`GET` / `POST`），校验超时参数 `> 0`；当 `followRedirects == true` 时 `maxRedirects > 0`，当 `followRedirects == false` 时强制关闭 `cpr::Redirect(0L)`（严禁重定向转发敏感凭据）。
 2. **传输与取消集成**：
    - 默认注入合规桌面浏览器/工具 `User-Agent` 及 `Accept-Encoding: gzip, deflate`；
-   - 通过 `cpr::ProgressCallback` 挂载 `cancelToken.isCancelled()` 检查：一旦返回 `true`，在 libcurl 进度回调中立即中止连接并返回 `ErrorCode::Cancelled`，确保点击“退出应用”时不会因慢速网页请求挂起数秒。
+   - 进度回调挂载 `cancelToken.isCancelled()` 检查：一旦返回 `true`，在 libcurl 进度回调中立即中止连接并返回 `ErrorCode::Cancelled`，确保点击“退出应用”或关闭设置窗时不会因慢速请求挂起。
 3. **错误边界收敛**：
    - `cpr::ErrorCode::OPERATION_TIMEDOUT` / `COULDNT_RESOLVE_HOST` / `COULDNT_CONNECT` → 统一映射为 `ErrorCode::NetworkUnreachable`；
-   - HTTP 连接本身成功时（即便状态码为 `401`/`429`/`500`）正常返回 `HttpResponse`，交由上层协议客户端（如 `AnthropicLlmClient`）按业务语义解析响应体中的错误详情。
+   - HTTP 连接本身成功时（即便状态码为 `401`/`429`/`500`）正常返回 `HttpResponse`，交由上层协议客户端按业务语义解析响应体中的错误详情。
 
 ### 4.2 `SpdlogLogger`（基于 `gabime/spdlog`）
 - 构造时通过构造器注入 `IPlatformPaths::cacheDir()`，配置双 Sink：
@@ -307,16 +417,17 @@ protected:
 ### 4.3 `SystemClock` 与 `ThreadPoolScheduler`
 - **`SystemClock`**：基于 `std::chrono::system_clock` 实现；仅在此单个 `.cpp` 内使用平台安全函数（POSIX `localtime_r` / Win32 `localtime_s`）填充 `LocalDateTime`，彻底隔离平台宏。
 - **`ThreadPoolScheduler`**：
-  - 采用轻量固定线程数（默认 `2` 个工作线程 + `1` 个 `std::condition_variable::wait_until` 定时调度线程），无需引入重型协程框架（遵循 KISS 原则）；
+  - 采用轻量固定线程数（默认 `2` 个工作线程 + `1` 个 `std::condition_variable::wait_until` 定时调度线程），同时支持 `scheduleAfter` 单次延迟与 `scheduleEvery` 周期任务；
   - `shutdown()` 设置退出标志并 `notify_all()`，随后 `join()` 全部后台线程。
 
 ---
 
 ## 5. CMake 模块边界与单元测试要点
 
-- **CMake 目标**：`dc_infra`（`STATIC` 库）
-  - `PUBLIC` 依赖：`dc_contracts`
-  - `PRIVATE` 依赖：`cpr::cpr`、`spdlog::spdlog`、`Threads::Threads`
+- **CMake 目标**：
+  - `dc_contracts`（`INTERFACE` 库）：仅暴露 `include/` 路径，**零第三方库依赖**；
+  - `dc_infra`（`STATIC` 库）：`PUBLIC` 依赖 `dc_contracts`，`PRIVATE` 依赖 `cpr::cpr`、`spdlog::spdlog`、`Threads::Threads`。
 - **单元测试覆盖**：
-  - 测试 `CprHttpClient` 对非法 URL 入参的边界拦截与 `CancelToken` 提前取消行为；
-  - 测试 `ThreadPoolScheduler` 的并发投递、周期触发、定时器取消及 `shutdown()` 无死锁退出。
+  - 测试 `Result<T>` / `VoidResult` 值语义构造、移动与错误传播，及 `CancelToken::combine` 组合取消；
+  - 测试 `CprHttpClient` 对非法 URL 入参的边界拦截、禁重定向配置与 `CancelToken` 提前取消行为；
+  - 测试 `ThreadPoolScheduler` 的并发投递、延迟单次任务、周期触发、定时器取消及 `shutdown()` 无死锁退出。

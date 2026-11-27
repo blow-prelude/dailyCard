@@ -152,7 +152,8 @@ public:
     virtual VoidResult navigateToRoute(const std::string& hashRoute) = 0;
 
     // 绑定前端 window.dailycard_invoke(reqJson) 异步处理器
-    // 注意：reply 回调是线程安全的（内部自动切回主线程调用 webview_return），允许后台任务异步返回
+    // 注意：reply 回调是线程安全的（内部自动切回主线程调用 webview_return），允许后台任务异步返回；
+    // 宿主实现必须持有自身 WebView 状态块的 std::weak_ptr，若窗口在后台执行期间已销毁或重建，迟到 reply 必须静默空操作丢弃
     using AsyncReplyFn = std::function<void(const std::string& responseJson)>;
     using RpcRequestHandler = std::function<void(const std::string& requestJson, AsyncReplyFn reply)>;
     virtual void bindAsyncRpc(RpcRequestHandler handler) = 0;
@@ -310,7 +311,7 @@ public:
 - 利用 `webview` 单头文件库的 `webview::webview`（传入已配置好 RGBA 透明通道与共享 `WebKitWebContext` 的 `GtkWindow*` 句柄）；
 - 调用 `w.bind("dailycard_invoke", ...)`（底层基于 `WebKitUserContentManager` 的 `script-message-received` 与注入脚本）：
   - 每次前端发起调用携带唯一 `seq` ID；
-  - `WebKitGtkWebViewHost` 将 `[w, seq]` 封装进线程安全的 `AsyncReplyFn`：当业务在后台线程完成（如 `settings.testConnection`）调用 `reply(respJson)` 时，内部通过 `IMainThreadDispatcher::postToMain` 回到 GTK 主线程调用 `w.resolve(seq, 0, respJson)`，安全唤醒前端 `Promise`。
+  - `WebKitGtkWebViewHost` 将 `[weakState, seq]`（通过 `std::weak_ptr` 指向当前实例生命周期控制块）封装进线程安全的 `AsyncReplyFn`：当业务在后台线程完成（如 `settings.testConnection`）调用 `reply(respJson)` 时，内部通过 `IMainThreadDispatcher::postToMain` 回到 GTK 主线程，先检查 `auto state = weakState.lock()` 确认原窗口与 WebView 实例仍然存活，随后才调用 `w.resolve(seq, 0, respJson)` 唤醒前端 `Promise`；若原窗口已被关闭销毁则安全忽略。
 
 ### 4. `AyatanaAppIndicatorTray`：Ubuntu GNOME 原生系统托盘
 针对本机已验证安装的 `libayatana-appindicator3-dev (0.5.90)` 与 `gnome-shell-extension-appindicator`：

@@ -7,7 +7,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(DAILYCARD_BUILD_TESTS "Build DailyCard C++ unit tests" ON)
-option(DAILYCARD_BUILD_LINUX_DESKTOP "Build L7 Linux desktop host and executable" OFF)
+if(UNIX AND NOT APPLE)
+    option(DAILYCARD_BUILD_LINUX_DESKTOP "Build L7 Linux desktop host and executable" ON)
+else()
+    option(DAILYCARD_BUILD_LINUX_DESKTOP "Build L7 Linux desktop host and executable" OFF)
+endif()
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Dependencies.cmake)
 

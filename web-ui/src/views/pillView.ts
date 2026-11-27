@@ -115,6 +115,14 @@ export function mountPillWidget(
   pillBox.addEventListener('pointercancel', () => {
     pointerActive = false;
   });
+  pillBox.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    if (options.onOpenSettingsRequested) {
+      options.onOpenSettingsRequested();
+    } else {
+      void appStore.dispatch('shell.openSettings', { tab: 'config' });
+    }
+  });
 
   const renderSnapshot = (snap: ShellSnapshot) => {
     pillBox.classList.toggle('dc-pill-dimmed', snap.pillState === 'checked_in');
@@ -150,7 +158,7 @@ export function mountPillSurfacePage(root: HTMLElement): () => void {
   document.body.classList.add('surface-transparent');
   root.replaceChildren();
   const gutter = document.createElement('div');
-  gutter.className = 'p-2 inline-flex items-center justify-end';
+  gutter.className = 'w-full h-full p-2 flex items-center justify-end';
   root.appendChild(gutter);
   const cleanup = mountPillWidget(gutter);
   return () => {

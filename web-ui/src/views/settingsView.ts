@@ -699,7 +699,7 @@ export function mountSettingsSurfacePage(root: HTMLElement, tab?: SettingsTabId)
   document.body.classList.remove('surface-transparent');
   root.replaceChildren();
   const page = document.createElement('div');
-  page.className = 'w-screen h-screen bg-paper';
+  page.className = 'w-screen h-screen bg-paper [&>*]:!rounded-none [&>*]:!border-0';
   root.appendChild(page);
   return mountSettingsWidget(page, { initialTab: tab });
 }

@@ -50,6 +50,20 @@ export function mountCardWidget(
   const charCountEl = document.createElement('span');
   charCountEl.className = 'font-mono tabular-nums';
 
+  const btnOpenSettings = document.createElement('button');
+  btnOpenSettings.type = 'button';
+  btnOpenSettings.title = '打开设置与学习足迹';
+  btnOpenSettings.className =
+    'dc-ease w-6 h-6 rounded-md flex items-center justify-center text-ink-muted hover:bg-paper-subtle hover:text-ink';
+  btnOpenSettings.appendChild(createSvgIcon(ICONS.sliders, 'w-3.5 h-3.5'));
+  btnOpenSettings.addEventListener('click', () => {
+    if (options.onOpenSettingsRequested) {
+      options.onOpenSettingsRequested();
+    } else {
+      void appStore.dispatch('shell.openSettings', { tab: 'config' });
+    }
+  });
+
   const btnClose = document.createElement('button');
   btnClose.type = 'button';
   btnClose.title = '收起卡片（不改变当前卡片已学状态）';
@@ -60,7 +74,7 @@ export function mountCardWidget(
     void appStore.dispatch('shell.hideCard', {});
   });
 
-  rightMeta.append(replenishTag, charCountEl, btnClose);
+  rightMeta.append(replenishTag, charCountEl, btnOpenSettings, btnClose);
   headerBar.append(leftBadges, rightMeta);
 
   // 2. Main Content Body
@@ -279,7 +293,7 @@ export function mountCardSurfacePage(root: HTMLElement): () => void {
   root.replaceChildren();
 
   const gutter = document.createElement('div');
-  gutter.className = 'p-2.5 flex justify-end';
+  gutter.className = 'w-full p-3.5 flex justify-end';
   root.appendChild(gutter);
 
   const cleanupWidget = mountCardWidget(gutter);

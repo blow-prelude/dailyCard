@@ -4,6 +4,7 @@
 #include "domain/card_batch_validator.hpp"
 #include <algorithm>
 #include <chrono>
+#include <future>
 #include <set>
 #include <string>
 #include <utility>
@@ -37,7 +38,8 @@ void CuratorPipeline::logWarn(std::string_view msg) const noexcept {
 }
 
 VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
-                                     const CancelToken& cancelToken) {
+                                     const CancelToken& cancelToken,
+                                     StageProgressFn onStageProgress) {
     if (cancelToken.isCancelled()) {
         return fail(ErrorCode::Cancelled, "CuratorPipeline", "Cancelled before pipeline start");
     }
@@ -57,6 +59,9 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
         return Unexpected(excludedRes.error());
     }
 
+    if (onStageProgress) {
+        onStageProgress("1/3 正在规划 C++/Linux 检索主题…");
+    }
     logInfo("[Step 1/4] Planning candidate C++/Linux topics (excluded fingerprints: " +
             std::to_string(excludedRes->size()) + ")");
 
@@ -71,20 +76,27 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
                     "planTopics returned fewer than 3 candidate topics");
     }
 
-    logInfo("[Step 2/4] Gathering authoritative web evidence across " +
+    if (onStageProgress) {
+        onStageProgress("2/3 正在并发检索并提取权威技术文档…");
+    }
+    logInfo("[Step 2/4] Gathering authoritative web evidence in parallel across " +
             std::to_string(topicsRes->size()) + " planned topics");
 
-    std::vector<ports::TopicEvidenceBundle> evidenceBundles;
-    evidenceBundles.reserve(kRequiredTopicCount);
-    std::set<std::string> globalUsedUrls;
-    bool anySearchHitFound = false;
+    struct PerTopicGatherOutcome {
+        SearchTopicPlan topic;
+        std::vector<ports::CleanWebDocument> docs;
+        bool hadSearchHits{false};
+        bool cancelled{false};
+    };
 
-    for (const auto& topicPlan : *topicsRes) {
-        if (evidenceBundles.size() >= kRequiredTopicCount) {
-            break;
-        }
+    auto gatherTopicEvidence = [this, &settings, &cancelToken](
+                                   const SearchTopicPlan& topicPlan) -> PerTopicGatherOutcome {
+        PerTopicGatherOutcome out;
+        out.topic = topicPlan;
+
         if (cancelToken.isCancelled()) {
-            return fail(ErrorCode::Cancelled, "CuratorPipeline", "Cancelled during topic search");
+            out.cancelled = true;
+            return out;
         }
 
         std::vector<ports::WebSearchHit> candidateHits;
@@ -105,7 +117,8 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
                 searchEngine_->search(q, settings.search, kMaxHitsPerQuery, cancelToken);
             if (!hitsRes) {
                 if (hitsRes.error().code == ErrorCode::Cancelled) {
-                    return Unexpected(hitsRes.error());
+                    out.cancelled = true;
+                    return out;
                 }
                 logWarn("Search query failed for '" + q + "': " + hitsRes.error().message);
                 continue;
@@ -113,8 +126,7 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
 
             for (auto& hit : *hitsRes) {
                 const auto cleanUrl = CardTextPolicy::trimAsciiWhitespace(hit.url);
-                if (cleanUrl.empty() || globalUsedUrls.count(cleanUrl) > 0 ||
-                    !topicSeenUrls.insert(cleanUrl).second) {
+                if (cleanUrl.empty() || !topicSeenUrls.insert(cleanUrl).second) {
                     continue;
                 }
                 hit.url = cleanUrl;
@@ -124,9 +136,9 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
 
         if (candidateHits.empty()) {
             logWarn("No search hits obtained for topic: " + topicPlan.focusSummary);
-            continue;
+            return out;
         }
-        anySearchHitFound = true;
+        out.hadSearchHits = true;
 
         std::stable_sort(candidateHits.begin(),
                          candidateHits.end(),
@@ -134,24 +146,23 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
                              return a.authorityWeight > b.authorityWeight;
                          });
 
-        ports::TopicEvidenceBundle bundle;
-        bundle.topic = topicPlan;
-
+        // Gather up to 3 candidate docs so cross-topic URL deduplication still leaves >= 1..2 docs.
+        constexpr std::size_t kPerTopicPreFetchCap = 3;
         for (const auto& hit : candidateHits) {
-            if (bundle.documents.size() >= kMaxDocsPerTopic) {
+            if (out.docs.size() >= kPerTopicPreFetchCap) {
                 break;
             }
             if (cancelToken.isCancelled()) {
-                return fail(ErrorCode::Cancelled,
-                            "CuratorPipeline",
-                            "Cancelled during content extraction");
+                out.cancelled = true;
+                return out;
             }
 
             auto docRes =
                 contentExtractor_->fetchAndExtract(hit.url, kMaxExtractChars, cancelToken);
             if (!docRes) {
                 if (docRes.error().code == ErrorCode::Cancelled) {
-                    return Unexpected(docRes.error());
+                    out.cancelled = true;
+                    return out;
                 }
                 logWarn("Extraction failed for " + hit.url + ": " + docRes.error().message);
                 continue;
@@ -164,16 +175,58 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
             extracted.url = hit.url;
             logInfo("Extracted reference doc (" + std::to_string(extracted.content.size()) +
                     " bytes) from " + extracted.url);
-            globalUsedUrls.insert(extracted.url);
-            bundle.documents.push_back(std::move(extracted));
+            out.docs.push_back(std::move(extracted));
         }
 
-        if (bundle.documents.empty()) {
+        if (out.docs.empty()) {
             logWarn("All candidate URLs failed extraction for topic: " + topicPlan.focusSummary);
+        }
+        return out;
+    };
+
+    // Launch bounded parallel tasks (at most 4 planned topics)
+    const std::size_t topicCap = std::min<std::size_t>(topicsRes->size(), 4U);
+    std::vector<std::future<PerTopicGatherOutcome>> futures;
+    futures.reserve(topicCap);
+    for (std::size_t i = 0; i < topicCap; ++i) {
+        futures.push_back(std::async(std::launch::async, gatherTopicEvidence, (*topicsRes)[i]));
+    }
+
+    std::vector<PerTopicGatherOutcome> outcomes;
+    outcomes.reserve(topicCap);
+    for (auto& fut : futures) {
+        outcomes.push_back(fut.get());
+    }
+
+    std::vector<ports::TopicEvidenceBundle> evidenceBundles;
+    evidenceBundles.reserve(kRequiredTopicCount);
+    std::set<std::string> globalUsedUrls;
+    bool anySearchHitFound = false;
+
+    for (auto& outcome : outcomes) {
+        if (outcome.cancelled || cancelToken.isCancelled()) {
+            return fail(ErrorCode::Cancelled, "CuratorPipeline", "Cancelled during web gathering");
+        }
+        if (outcome.hadSearchHits) {
+            anySearchHitFound = true;
+        }
+        if (evidenceBundles.size() >= kRequiredTopicCount) {
             continue;
         }
 
-        evidenceBundles.push_back(std::move(bundle));
+        ports::TopicEvidenceBundle bundle;
+        bundle.topic = std::move(outcome.topic);
+        for (auto& doc : outcome.docs) {
+            if (bundle.documents.size() >= kMaxDocsPerTopic) {
+                break;
+            }
+            if (globalUsedUrls.insert(doc.url).second) {
+                bundle.documents.push_back(std::move(doc));
+            }
+        }
+        if (!bundle.documents.empty()) {
+            evidenceBundles.push_back(std::move(bundle));
+        }
     }
 
     if (evidenceBundles.size() < kRequiredTopicCount) {
@@ -185,6 +238,9 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
                         " of 3 required topics obtained verified documents");
     }
 
+    if (onStageProgress) {
+        onStageProgress("3/3 正在基于权威文档合成 3×3 递进卡片…");
+    }
     logInfo("[Step 3/4] Synthesizing 3x3 progressive card groups from verified web evidence");
 
     std::string effectivePrompt = promptRes->content;
@@ -197,7 +253,6 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
             return Unexpected(rawGroupsRes.error());
         }
 
-        // Namespace LLM-emitted groupId/cardId with batch epoch ms so short IDs ("g1") never collide across batches.
         const auto batchEpochMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                       std::chrono::system_clock::now().time_since_epoch())
                                       .count();
@@ -229,13 +284,16 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
 
         lastValidationError = validatedRes.error();
         if (synthAttempt == 0 && !cancelToken.isCancelled()) {
+            if (onStageProgress) {
+                onStageProgress("3/3 正在自动修正单卡格式并重新合成…");
+            }
             logWarn("Batch validation failed on attempt 1 (" + lastValidationError.message +
                     "), retrying synthesis once with strict correction hint...");
             effectivePrompt =
                 promptRes->content +
                 "\n\n【上一轮输出校验失败修正指令】上一轮生成因以下原因未通过硬校验：" +
                 lastValidationError.message +
-                "。请务必缩短过长卡片正文（确保每张卡总字符数严格 <= 170）、修正标题长度（<= 55）并仅使用对应证据组白名单内的 sourceUrl！";
+                "。请务必确保正好 3 组×每组 3 张卡（stepIndex 1,2,3）、缩短过长卡片正文（<= 160 字符）、9 张卡标题与主题互不重复，并仅使用对应证据组白名单内的 sourceUrl！";
         }
     }
 

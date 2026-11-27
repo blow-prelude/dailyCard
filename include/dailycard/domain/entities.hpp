@@ -67,6 +67,7 @@ struct DomainSnapshot {
     std::size_t learnedTotalCount{0};
     int streakDays{0};
     bool isReplenishing{false};
+    std::optional<std::string> replenishStage;
     std::optional<std::string> lastSyncError;
     ThemeMode theme{ThemeMode::Light};
     std::string dailyResetTime{"13:30"};

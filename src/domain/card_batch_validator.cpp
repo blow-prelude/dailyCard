@@ -37,7 +37,7 @@ Result<std::vector<CardGroup>> CardBatchValidator::validateAndNormalizeBatch(
 
     std::set<std::string> seenGroupIds;
     std::set<std::string> seenCardIds;
-    std::set<std::string> batchTopicKeys;
+    std::set<std::string> crossGroupTopicKeys;
     std::set<std::string> batchTitles;
 
     std::vector<CardGroup> normalizedGroups;
@@ -85,7 +85,9 @@ Result<std::vector<CardGroup>> CardBatchValidator::validateAndNormalizeBatch(
                         "Each CardGroup must contain exactly 3 progressive cards");
         }
 
+        std::set<std::string> currentGroupTopicKeys;
         cleanGroup.cards.reserve(kExpectedCardsPerGroup);
+
         for (std::size_t s = 0; s < kExpectedCardsPerGroup; ++s) {
             const auto& rawCard = rawGroup.cards[s];
             const int expectedStep = static_cast<int>(s + 1U);
@@ -98,11 +100,9 @@ Result<std::vector<CardGroup>> CardBatchValidator::validateAndNormalizeBatch(
             Card cleanCard;
             cleanCard.id = CardTextPolicy::trimAsciiWhitespace(rawCard.id);
             cleanCard.groupId = cleanGroup.groupId;
-            cleanCard.domain = cleanCard.domain.empty()
-                                   ? (CardTextPolicy::trimAsciiWhitespace(rawCard.domain).empty()
-                                          ? cleanGroup.domain
-                                          : CardTextPolicy::trimAsciiWhitespace(rawCard.domain))
-                                   : cleanCard.domain;
+            cleanCard.domain = CardTextPolicy::trimAsciiWhitespace(rawCard.domain).empty()
+                                   ? cleanGroup.domain
+                                   : CardTextPolicy::trimAsciiWhitespace(rawCard.domain);
             cleanCard.stepIndex = expectedStep;
             cleanCard.stepTotal = 3;
             cleanCard.title = CardTextPolicy::trimAsciiWhitespace(rawCard.title);
@@ -140,8 +140,8 @@ Result<std::vector<CardGroup>> CardBatchValidator::validateAndNormalizeBatch(
                                 std::to_string(g + 1) + ": " + cleanCard.sourceUrl);
             }
 
-            const auto normTopic = CardTextPolicy::normalizeFingerprintKey(cleanCard.topicKey);
-            const auto normTitle = CardTextPolicy::normalizeFingerprintKey(cleanCard.title);
+            std::string normTopic = CardTextPolicy::normalizeFingerprintKey(cleanCard.topicKey);
+            const std::string normTitle = CardTextPolicy::normalizeFingerprintKey(cleanCard.title);
             if (normTopic.empty() || normTitle.empty()) {
                 return fail(ErrorCode::ContentValidationFailed,
                             "CardBatchValidator",
@@ -154,17 +154,32 @@ Result<std::vector<CardGroup>> CardBatchValidator::validateAndNormalizeBatch(
                             "Card collides with excluded historical/buffered fingerprint: " +
                                 cleanCard.topicKey);
             }
-            if (!batchTopicKeys.insert(normTopic).second ||
+            if (crossGroupTopicKeys.count(normTopic) > 0 ||
                 !batchTitles.insert(normTitle).second) {
                 return fail(ErrorCode::ContentValidationFailed,
                             "CardBatchValidator",
-                            "Duplicate topicKey or title within the same 9-card batch: " +
+                            "Duplicate topicKey across groups or duplicate title in batch: " +
                                 cleanCard.topicKey);
+            }
+
+            // If the LLM assigned the group's shared topicKey to multiple progressive steps
+            // of the SAME group (with distinct titles), qualify with step index cleanly.
+            if (!currentGroupTopicKeys.insert(normTopic).second) {
+                cleanCard.topicKey += ".step" + std::to_string(expectedStep);
+                normTopic = CardTextPolicy::normalizeFingerprintKey(cleanCard.topicKey);
+                if (excludedTopicKeys.count(normTopic) > 0 ||
+                    !currentGroupTopicKeys.insert(normTopic).second) {
+                    return fail(ErrorCode::ContentValidationFailed,
+                                "CardBatchValidator",
+                                "Duplicate topicKey within group after step qualification: " +
+                                    cleanCard.topicKey);
+                }
             }
 
             cleanGroup.cards.push_back(std::move(cleanCard));
         }
 
+        crossGroupTopicKeys.insert(currentGroupTopicKeys.begin(), currentGroupTopicKeys.end());
         normalizedGroups.push_back(std::move(cleanGroup));
     }
 

@@ -115,6 +115,8 @@ nlohmann::json toJsonShellSnapshot(const ShellViewState& state) {
         {"learnedTotalCount", d.learnedTotalCount},
         {"streakDays", d.streakDays},
         {"isReplenishing", d.isReplenishing},
+        {"replenishStage",
+         d.replenishStage.has_value() ? nlohmann::json(*d.replenishStage) : nlohmann::json(nullptr)},
         {"lastSyncError",
          d.lastSyncError.has_value() ? nlohmann::json(*d.lastSyncError) : nlohmann::json(nullptr)},
         {"theme", ViewModelSerializer::themeModeToString(d.theme)},

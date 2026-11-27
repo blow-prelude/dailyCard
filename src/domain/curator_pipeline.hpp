@@ -7,7 +7,9 @@
 #include "dailycard/ports/i_gateways.hpp"
 #include "dailycard/ports/i_repositories.hpp"
 #include <cstddef>
+#include <functional>
 #include <memory>
+#include <string_view>
 
 namespace dailycard::domain {
 
@@ -18,6 +20,8 @@ public:
     static constexpr std::size_t kMaxHitsPerQuery = 6;
     static constexpr std::size_t kMaxExtractChars = 2400;
 
+    using StageProgressFn = std::function<void(std::string_view stageMessage)>;
+
     CuratorPipeline(std::shared_ptr<ports::ICardRepository> cardRepo,
                     std::shared_ptr<ports::IPromptStore> promptStore,
                     std::shared_ptr<ports::ILlmClient> llmClient,
@@ -25,7 +29,9 @@ public:
                     std::shared_ptr<ports::IContentExtractor> contentExtractor,
                     std::shared_ptr<pal::ILogger> logger);
 
-    VoidResult runBatch(const AppSettings& settings, const CancelToken& cancelToken);
+    VoidResult runBatch(const AppSettings& settings,
+                        const CancelToken& cancelToken,
+                        StageProgressFn onStageProgress = {});
 
 private:
     void logInfo(std::string_view msg) const noexcept;

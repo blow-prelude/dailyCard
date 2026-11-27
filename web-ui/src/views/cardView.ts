@@ -115,14 +115,18 @@ export function mountCardWidget(
   const btnFetchNow = document.createElement('button');
   btnFetchNow.type = 'button';
   btnFetchNow.className =
-    'dc-ease px-3 py-1.5 rounded-lg bg-accent hover:bg-accent-hover text-accent-fg text-xs font-medium';
+    'dc-ease px-3 py-1.5 rounded-lg bg-accent hover:bg-accent-hover text-accent-fg text-xs font-medium disabled:opacity-55 disabled:cursor-not-allowed';
   btnFetchNow.textContent = '立即抓取 3×3';
   btnFetchNow.addEventListener('click', () => {
+    if (btnFetchNow.disabled) return;
     void appStore.dispatch('buffer.triggerReplenish', {});
   });
 
+  const emptyErrorHint = document.createElement('p');
+  emptyErrorHint.className = 'hidden text-xs text-danger px-2 leading-relaxed';
+
   emptyBtnRow.append(btnGoConfig, btnFetchNow);
-  emptyBox.append(emptyTitle, emptyBtnRow);
+  emptyBox.append(emptyTitle, emptyErrorHint, emptyBtnRow);
 
   contentArea.append(articleBox, emptyBox);
 
@@ -225,6 +229,8 @@ export function mountCardWidget(
     if (snap.isReplenishing) {
       replenishTag.classList.remove('hidden');
       replenishTag.classList.add('inline-flex');
+      replenishLabel.textContent = snap.replenishStage ? '抓取中' : '补货中';
+      replenishTag.title = snap.replenishStage || '后台正在静默检索补充 3×3 知识点';
     } else {
       replenishTag.classList.add('hidden');
       replenishTag.classList.remove('inline-flex');
@@ -250,12 +256,32 @@ export function mountCardWidget(
       renderedCardId = null;
       articleBox.classList.add('hidden');
       emptyBox.classList.remove('hidden');
-      domainBadge.textContent = '缓冲槽空载';
+      domainBadge.textContent = snap.isReplenishing ? '正在抓取新卡片' : '缓冲槽空载';
       stepBadge.textContent = '--';
       charCountEl.textContent = '0 字';
       btnKnown.disabled = true;
       btnAnother.disabled = true;
       btnCheckIn.disabled = true;
+
+      if (snap.isReplenishing) {
+        emptyTitle.className = 'text-xs font-medium text-amberdot';
+        emptyTitle.textContent =
+          snap.replenishStage || '正在联网检索权威技术文档并合成 3×3 递进卡片（约 20~30 秒）…';
+        emptyErrorHint.classList.add('hidden');
+        btnFetchNow.disabled = true;
+        btnFetchNow.textContent = '抓取合成中…';
+      } else {
+        emptyTitle.className = 'text-xs text-ink-muted';
+        emptyTitle.textContent = '当前缓冲槽暂无待推送卡片，请配置接口或立即拉取新一批知识点。';
+        btnFetchNow.disabled = false;
+        btnFetchNow.textContent = snap.lastSyncError ? '重新抓取 3×3' : '立即抓取 3×3';
+        if (snap.lastSyncError) {
+          emptyErrorHint.textContent = `上次抓取未完成：${snap.lastSyncError}`;
+          emptyErrorHint.classList.remove('hidden');
+        } else {
+          emptyErrorHint.classList.add('hidden');
+        }
+      }
       return;
     }
 

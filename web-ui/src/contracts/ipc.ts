@@ -27,6 +27,7 @@ export interface ShellSnapshot {
   learnedTotalCount: number;
   streakDays: number;
   isReplenishing: boolean;
+  replenishStage?: string | null;
   lastSyncError: string | null;
   theme: ThemeMode;
   dailyResetTime: string;

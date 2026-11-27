@@ -76,6 +76,7 @@ private:
     mutable std::mutex stateMutex_;
     mutable std::uint64_t domainRevision_{0};
     std::string activeCycleId_;
+    std::optional<std::string> replenishStage_;
     std::optional<std::string> lastSyncError_;
     std::vector<std::weak_ptr<IDomainEventListener>> listeners_;
     pal::TimerTaskId rolloverTimerId_{0};

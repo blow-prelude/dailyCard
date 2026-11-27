@@ -430,14 +430,16 @@ export function mountSettingsWidget(
   const btnManualRefill = document.createElement('button');
   btnManualRefill.type = 'button';
   btnManualRefill.className =
-    'dc-ease mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded border border-line-strong bg-paper-elevated hover:border-accent text-xs text-ink';
-  btnManualRefill.append(createSvgIcon(ICONS.refresh, 'w-3 h-3'));
+    'dc-ease mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded border border-line-strong bg-paper-elevated hover:border-accent text-xs text-ink disabled:opacity-55 disabled:cursor-not-allowed';
+  const refillIcon = createSvgIcon(ICONS.refresh, 'w-3 h-3');
+  btnManualRefill.append(refillIcon);
   const refillBtnText = document.createElement('span');
   refillBtnText.textContent = '后台补充一批';
   btnManualRefill.appendChild(refillBtnText);
   btnManualRefill.addEventListener('click', async () => {
+    if (btnManualRefill.disabled) return;
     await appStore.dispatch('buffer.triggerReplenish', {});
-    flashFeedback('已触发后台静默抓取 3×3 递进卡片组');
+    flashFeedback('已启动后台抓取管线（约 20~30 秒完成入库）');
   });
   mBuffer.box.appendChild(btnManualRefill);
 
@@ -673,11 +675,20 @@ export function mountSettingsWidget(
     mLearned.sub.textContent = '永久注入去重指纹库';
 
     mBuffer.val.textContent = `${snap.bufferedCount} 张`;
-    mBuffer.sub.textContent = snap.isReplenishing
-      ? '后台正在静默抓取补充…'
-      : snap.bufferedCount >= 9
-        ? '满足 ≥9 张零延迟水位'
-        : '低于 9 张水位，等待补充';
+    btnManualRefill.disabled = snap.isReplenishing;
+    refillBtnText.textContent = snap.isReplenishing ? '正在抓取合成…' : '后台补充一批';
+
+    if (snap.isReplenishing) {
+      mBuffer.sub.className = 'text-xs text-amberdot font-medium';
+      mBuffer.sub.textContent = snap.replenishStage || '后台正在静默抓取补充…';
+    } else if (snap.lastSyncError) {
+      mBuffer.sub.className = 'text-xs text-danger';
+      mBuffer.sub.textContent = `上次抓取异常：${snap.lastSyncError}`;
+    } else {
+      mBuffer.sub.className = 'text-xs text-ink-muted';
+      mBuffer.sub.textContent =
+        snap.bufferedCount >= 9 ? '满足 ≥9 张零延迟水位' : '低于 9 张水位，可点击下方补充';
+    }
 
     if (activeTab === 'footprint') {
       void reloadHistory();

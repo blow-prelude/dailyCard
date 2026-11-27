@@ -125,7 +125,16 @@ export function mountPillWidget(
   });
 
   const renderSnapshot = (snap: ShellSnapshot) => {
-    pillBox.classList.toggle('dc-pill-dimmed', snap.pillState === 'checked_in');
+    pillBox.classList.toggle(
+      'dc-pill-dimmed',
+      snap.pillState === 'checked_in' && !(snap.isReplenishing && snap.bufferedCount === 0)
+    );
+
+    if (snap.isReplenishing && snap.bufferedCount === 0) {
+      statusDot.className = 'w-2 h-2 rounded-full bg-amberdot dc-dot-breathe shrink-0';
+      labelEl.textContent = '⟳ 正在抓取…';
+      return;
+    }
 
     switch (snap.pillState) {
       case 'checked_in':

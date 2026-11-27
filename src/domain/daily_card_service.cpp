@@ -407,6 +407,7 @@ Result<DomainSnapshot> DailyCardService::captureSnapshotLocked() const {
     snap.learnedTotalCount = *consumedRes;
     snap.streakDays = *streakRes;
     snap.isReplenishing = isReplenishing_.load(std::memory_order_acquire);
+    snap.replenishStage = snap.isReplenishing ? replenishStage_ : std::nullopt;
     snap.lastSyncError = lastSyncError_;
     snap.theme = settingsRes->theme;
     snap.dailyResetTime = settingsRes->dailyResetTime;
@@ -487,6 +488,7 @@ void DailyCardService::maybeTriggerReplenish(bool manualForce) {
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         lastSyncError_.reset();
+        replenishStage_ = "正在启动后台抓取管线…";
         auto snapRes = captureSnapshotLocked();
         if (snapRes) {
             startSnap = std::move(*snapRes);
@@ -529,7 +531,21 @@ void DailyCardService::runReplenishWorker() {
         return;
     }
 
-    const auto batchRes = curatorPipeline_->runBatch(*settingsRes, appCancelToken_);
+    const auto batchRes = curatorPipeline_->runBatch(
+        *settingsRes, appCancelToken_, [this](std::string_view stageMsg) {
+            std::optional<DomainSnapshot> progressSnap;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                replenishStage_ = std::string(stageMsg);
+                auto s = captureSnapshotLocked();
+                if (s) {
+                    progressSnap = std::move(*s);
+                }
+            }
+            if (progressSnap) {
+                notifySnapshotUpdated(*progressSnap);
+            }
+        });
     guard.releaseNow();
 
     if (appCancelToken_.isCancelled() ||
@@ -537,6 +553,7 @@ void DailyCardService::runReplenishWorker() {
         std::optional<DomainSnapshot> cancelSnap;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
+            replenishStage_.reset();
             auto s = captureSnapshotLocked();
             if (s) {
                 cancelSnap = std::move(*s);
@@ -551,6 +568,7 @@ void DailyCardService::runReplenishWorker() {
     std::optional<DomainSnapshot> finishSnap;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
+        replenishStage_.reset();
         if (batchRes) {
             lastSyncError_.reset();
         } else {

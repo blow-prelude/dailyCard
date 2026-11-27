@@ -337,6 +337,24 @@ TEST(CardBatchValidatorTest, EnforcesPerGroupEvidenceWhitelistAndLengthBounds) {
     auto titleRes = CardBatchValidator::validateAndNormalizeBatch(longTitleGroups, bundles, {});
     ASSERT_FALSE(titleRes.has_value());
     EXPECT_EQ(titleRes.error().code, ErrorCode::ContentValidationFailed);
+
+    // Intra-group shared topicKey across steps 1..3 (with distinct titles) auto-qualifies step suffix
+    auto sharedGroupTopic = validGroups;
+    for (auto& c : sharedGroupTopic[0].cards) {
+        c.topicKey = "cpp.umap.rehash";
+    }
+    auto intraOk = CardBatchValidator::validateAndNormalizeBatch(sharedGroupTopic, bundles, {});
+    ASSERT_TRUE(intraOk.has_value()) << intraOk.error().message;
+    EXPECT_EQ((*intraOk)[0].cards[0].topicKey, "cpp.umap.rehash");
+    EXPECT_EQ((*intraOk)[0].cards[1].topicKey, "cpp.umap.rehash.step2");
+    EXPECT_EQ((*intraOk)[0].cards[2].topicKey, "cpp.umap.rehash.step3");
+
+    // Cross-group duplicate topicKey MUST still fail
+    auto crossGroupDup = validGroups;
+    crossGroupDup[1].cards[0].topicKey = crossGroupDup[0].cards[0].topicKey;
+    auto crossDupRes = CardBatchValidator::validateAndNormalizeBatch(crossGroupDup, bundles, {});
+    ASSERT_FALSE(crossDupRes.has_value());
+    EXPECT_EQ(crossDupRes.error().code, ErrorCode::ContentValidationFailed);
 }
 
 TEST(CuratorPipelineTest, UsesFallbackTopicAndAbortsWhenFewerThanThreeTopicsHaveEvidence) {

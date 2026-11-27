@@ -1,9 +1,54 @@
+# --- 编译与构建中间产物 ---
+build/
+build-*/
+cmake-build-*/
+out/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+compile_commands.json
+.cache/
 **/node_modules/
 **/dist/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.pdb
 
-
+# --- 本地运行数据与日志 ---
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
 *.log
+logs/
+*.lock
+*.sock
 
+# --- 用户信息、本地配置与敏感凭据 ---
+.env
+.env.*
+*.key
+*.pem
+*.secret
+*credentials*
+config.local.*
+settings.local.*
+custom_curator.md
+
+# --- 编辑器缓存与隔离工作树 ---
 .vscode/
+.idea/
+*.swp
+.DS_Store
 .worktree/
-build/

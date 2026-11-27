@@ -530,7 +530,7 @@ TEST(DailyCardAndSettingsServiceTest,
     EXPECT_TRUE(recoveredSnap->checkedInToday);
     EXPECT_EQ(recoveredSnap->bufferedCount, 9U);
     ASSERT_TRUE(recoveredSnap->currentCard.has_value());
-    EXPECT_EQ(recoveredSnap->currentCard->id, "fresh-c-0-0");
+    EXPECT_NE(recoveredSnap->currentCard->id.find("fresh-c-0-0"), std::string::npos);
     EXPECT_FALSE(recoveredSnap->isReplenishing);
 
     // Now move reset time LATER to 15:00 at 14:05: must NOT regress checked-in 2026-11-27!

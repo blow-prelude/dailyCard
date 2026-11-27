@@ -70,7 +70,11 @@ int main(int argc, char** argv) {
     auto scheduler = std::make_shared<infra::ThreadPoolScheduler>(2);
     auto secretObfuscator = std::make_shared<infra::LocalSecretObfuscator>();
 
-    logger->log(pal::LogLevel::Info, "Main", "Starting DailyCard desktop host");
+    logger->log(pal::LogLevel::Info,
+                "Main",
+                "Starting DailyCard desktop host (log=" +
+                    (paths->cacheDir() / "logs" / "dailycard.log").string() +
+                    ", db=" + (paths->dataDir() / "dailycard.db").string() + ")");
 
     // L4 Persistence
     auto dbManager = std::make_shared<persistence::DatabaseManager>(*paths);

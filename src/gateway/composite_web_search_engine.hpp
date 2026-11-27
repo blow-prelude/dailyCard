@@ -23,6 +23,7 @@ public:
     static int scoreDomainAuthority(std::string_view url);
     static bool isBlacklistedUrl(std::string_view url);
     static std::string decodeDuckDuckGoTargetUrl(std::string_view rawHref);
+    static std::string decodeBingTargetUrl(std::string_view rawHref);
 
 private:
     Result<std::vector<ports::WebSearchHit>> searchViaSearxng(
@@ -33,6 +34,13 @@ private:
     Result<std::vector<ports::WebSearchHit>> searchViaDuckDuckGoHtml(
         const std::string& encodedQuery,
         const CancelToken& cancelToken);
+
+    Result<std::vector<ports::WebSearchHit>> searchViaBingHtml(
+        const std::string& encodedQuery,
+        const CancelToken& cancelToken);
+
+    void logInfo(std::string_view msg) const noexcept;
+    void logWarn(std::string_view msg) const noexcept;
 
     std::shared_ptr<pal::IHttpClient> httpClient_;
     std::shared_ptr<pal::ILogger> logger_;

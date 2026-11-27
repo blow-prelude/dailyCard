@@ -99,6 +99,38 @@ std::string urlDecode(std::string_view input) {
     return out;
 }
 
+int base64UrlVal(char c) noexcept {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '-' || c == '+') return 62;
+    if (c == '_' || c == '/') return 63;
+    return -1;
+}
+
+std::string base64UrlDecode(std::string_view in) {
+    std::string out;
+    out.reserve((in.size() * 3U) / 4U);
+    unsigned int val = 0;
+    int bits = -8;
+    for (char ch : in) {
+        if (ch == '=') {
+            break;
+        }
+        const int v = base64UrlVal(ch);
+        if (v < 0) {
+            continue;
+        }
+        val = (val << 6U) | static_cast<unsigned int>(v);
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back(static_cast<char>((val >> static_cast<unsigned int>(bits)) & 0xFFU));
+            bits -= 8;
+        }
+    }
+    return out;
+}
+
 std::string extractHostLower(std::string_view url) {
     std::size_t pos = 0;
     if (startsWithIgnoreCase(url, "https://")) {
@@ -180,6 +212,18 @@ CompositeWebSearchEngine::CompositeWebSearchEngine(
     std::shared_ptr<pal::ILogger> logger)
     : httpClient_(std::move(httpClient)), logger_(std::move(logger)) {}
 
+void CompositeWebSearchEngine::logInfo(std::string_view msg) const noexcept {
+    if (logger_ != nullptr) {
+        logger_->log(pal::LogLevel::Info, "CompositeWebSearchEngine", msg);
+    }
+}
+
+void CompositeWebSearchEngine::logWarn(std::string_view msg) const noexcept {
+    if (logger_ != nullptr) {
+        logger_->log(pal::LogLevel::Warn, "CompositeWebSearchEngine", msg);
+    }
+}
+
 int CompositeWebSearchEngine::scoreDomainAuthority(std::string_view url) {
     const std::string host = extractHostLower(url);
     if (host.empty()) {
@@ -188,6 +232,7 @@ int CompositeWebSearchEngine::scoreDomainAuthority(std::string_view url) {
 
     static constexpr std::string_view kTier1Domains[] = {
         "cppreference.com",
+        "cppreference.cn",
         "man7.org",
         "docs.kernel.org",
         "kernel.org",
@@ -207,6 +252,7 @@ int CompositeWebSearchEngine::scoreDomainAuthority(std::string_view url) {
         "abseil.io",
         "boost.org",
         "github.com",
+        "github.io",
     };
     for (const auto d : kTier2Domains) {
         if (hostMatchesDomain(host, d)) {
@@ -232,7 +278,10 @@ bool CompositeWebSearchEngine::isBlacklistedUrl(std::string_view url) {
         "csdn.net",
         "quora.com",
         "pinterest.com",
+        "baike.baidu.com",
         "duckduckgo.com",
+        "bing.com",
+        "microsoft.com",
     };
     for (const auto d : kBlockedDomains) {
         if (hostMatchesDomain(host, d)) {
@@ -241,6 +290,11 @@ bool CompositeWebSearchEngine::isBlacklistedUrl(std::string_view url) {
     }
 
     const std::string path = extractPathLower(url);
+    // Reject bare domain homepages (e.g. "https://en.cppreference.com/") which are index menus, not articles.
+    if (path.empty() || path == "/") {
+        return true;
+    }
+
     static constexpr std::string_view kBlockedExts[] = {
         ".pdf", ".zip", ".tar.gz", ".tgz", ".xz", ".7z", ".deb", ".rpm", ".exe", ".png", ".jpg"
     };
@@ -282,6 +336,40 @@ std::string CompositeWebSearchEngine::decodeDuckDuckGoTargetUrl(std::string_view
     return href;
 }
 
+std::string CompositeWebSearchEngine::decodeBingTargetUrl(std::string_view rawHref) {
+    std::string href = domain::CardTextPolicy::trimAsciiWhitespace(rawHref);
+    if (href.empty()) {
+        return {};
+    }
+
+    // Decode Bing click-wrapper URLs: https://www.bing.com/ck/a?...&u=a1<base64url>&...
+    const auto host = extractHostLower(href);
+    if (hostMatchesDomain(host, "bing.com")) {
+        const auto qPos = href.find('?');
+        if (qPos != std::string::npos) {
+            const std::string_view queryPart = std::string_view(href).substr(qPos + 1U);
+            std::size_t start = 0;
+            while (start < queryPart.size()) {
+                std::size_t amp = queryPart.find('&', start);
+                if (amp == std::string_view::npos) {
+                    amp = queryPart.size();
+                }
+                const std::string_view kv = queryPart.substr(start, amp - start);
+                if (kv.rfind("u=a1", 0) == 0 && kv.size() > 4U) {
+                    const std::string decoded = base64UrlDecode(kv.substr(4U));
+                    if (startsWithIgnoreCase(decoded, "http://") ||
+                        startsWithIgnoreCase(decoded, "https://")) {
+                        return domain::CardTextPolicy::trimAsciiWhitespace(decoded);
+                    }
+                }
+                start = amp + 1U;
+            }
+        }
+    }
+
+    return href;
+}
+
 Result<std::vector<ports::WebSearchHit>> CompositeWebSearchEngine::search(
     const std::string& query,
     const domain::SearchConfig& searchCfg,
@@ -300,6 +388,7 @@ Result<std::vector<ports::WebSearchHit>> CompositeWebSearchEngine::search(
 
     const std::string encodedQuery = urlEncode(cleanQuery);
     std::vector<ports::WebSearchHit> rawHits;
+    std::string activeProvider;
 
     const std::string searxBase =
         domain::CardTextPolicy::trimAsciiWhitespace(searchCfg.searxngBaseUrl);
@@ -307,40 +396,77 @@ Result<std::vector<ports::WebSearchHit>> CompositeWebSearchEngine::search(
         auto searxRes = searchViaSearxng(searxBase, encodedQuery, cancelToken);
         if (searxRes && !searxRes->empty()) {
             rawHits = std::move(*searxRes);
+            activeProvider = "SearXNG";
         } else if (!searxRes && searxRes.error().code == ErrorCode::Cancelled) {
             return Unexpected(searxRes.error());
-        } else if (logger_ != nullptr) {
+        } else {
             const std::string reason =
                 searxRes ? "empty result set" : searxRes.error().message;
-            logger_->log(pal::LogLevel::Warn,
-                         "CompositeWebSearchEngine",
-                         "SearXNG channel unavailable (" + reason +
-                             "), falling back to DuckDuckGo HTML");
+            logWarn("SearXNG channel unavailable (" + reason +
+                    "), falling back to DuckDuckGo HTML");
         }
     }
 
-    if (rawHits.empty()) {
-        auto ddgRes = searchViaDuckDuckGoHtml(encodedQuery, cancelToken);
-        if (!ddgRes) {
-            return Unexpected(ddgRes.error());
+    auto filterAndRank = [&](std::vector<ports::WebSearchHit> candidates) {
+        std::set<std::string> seenUrls;
+        std::vector<ports::WebSearchHit> out;
+        out.reserve(candidates.size());
+        for (auto& h : candidates) {
+            h.url = domain::CardTextPolicy::trimAsciiWhitespace(h.url);
+            if (h.url.empty() || isBlacklistedUrl(h.url)) {
+                continue;
+            }
+            if (!seenUrls.insert(h.url).second) {
+                continue;
+            }
+            h.authorityWeight = scoreDomainAuthority(h.url);
+            out.push_back(std::move(h));
         }
-        rawHits = std::move(*ddgRes);
-    }
+        std::stable_sort(out.begin(),
+                         out.end(),
+                         [](const ports::WebSearchHit& a, const ports::WebSearchHit& b) {
+                             return a.authorityWeight > b.authorityWeight;
+                         });
+        return out;
+    };
 
-    std::set<std::string> seenUrls;
     std::vector<ports::WebSearchHit> filtered;
-    filtered.reserve(rawHits.size());
+    if (!rawHits.empty()) {
+        filtered = filterAndRank(std::move(rawHits));
+    }
 
-    for (auto& h : rawHits) {
-        h.url = domain::CardTextPolicy::trimAsciiWhitespace(h.url);
-        if (h.url.empty() || isBlacklistedUrl(h.url)) {
-            continue;
+    // Channel 2: DuckDuckGo HTML (zero-key primary)
+    if (filtered.empty()) {
+        auto ddgRes = searchViaDuckDuckGoHtml(encodedQuery, cancelToken);
+        if (ddgRes && !ddgRes->empty()) {
+            filtered = filterAndRank(std::move(*ddgRes));
+            if (!filtered.empty()) {
+                activeProvider = "DuckDuckGoHTML";
+            }
+        } else if (!ddgRes) {
+            if (ddgRes.error().code == ErrorCode::Cancelled) {
+                return Unexpected(ddgRes.error());
+            }
+            logWarn("DuckDuckGo HTML channel did not return usable results (" +
+                    ddgRes.error().message + "), falling back to Bing HTML");
         }
-        if (!seenUrls.insert(h.url).second) {
-            continue;
+    }
+
+    // Channel 3: Bing HTML fallback (resilient when shared TUN/proxy exit IP gets DDG HTTP 202)
+    if (filtered.empty()) {
+        auto bingRes = searchViaBingHtml(encodedQuery, cancelToken);
+        if (!bingRes) {
+            if (bingRes.error().code == ErrorCode::Cancelled) {
+                return Unexpected(bingRes.error());
+            }
+            logWarn("Bing HTML fallback failed for '" + cleanQuery +
+                    "': " + bingRes.error().message);
+        } else if (!bingRes->empty()) {
+            filtered = filterAndRank(std::move(*bingRes));
+            if (!filtered.empty()) {
+                activeProvider = "BingHTML";
+            }
         }
-        h.authorityWeight = scoreDomainAuthority(h.url);
-        filtered.push_back(std::move(h));
     }
 
     if (filtered.empty()) {
@@ -349,15 +475,13 @@ Result<std::vector<ports::WebSearchHit>> CompositeWebSearchEngine::search(
                     "No usable authoritative web search hits for query: " + cleanQuery);
     }
 
-    std::stable_sort(filtered.begin(),
-                     filtered.end(),
-                     [](const ports::WebSearchHit& a, const ports::WebSearchHit& b) {
-                         return a.authorityWeight > b.authorityWeight;
-                     });
-
     if (filtered.size() > maxHits) {
         filtered.resize(maxHits);
     }
+
+    logInfo("Search '" + cleanQuery + "' via " + activeProvider + " -> " +
+            std::to_string(filtered.size()) + " hits (top: " + filtered.front().url +
+            ", weight=" + std::to_string(filtered.front().authorityWeight) + ")");
     return filtered;
 }
 
@@ -390,7 +514,7 @@ Result<std::vector<ports::WebSearchHit>> CompositeWebSearchEngine::searchViaSear
     if (!respRes) {
         return Unexpected(respRes.error());
     }
-    if (respRes->statusCode < 200 || respRes->statusCode >= 300) {
+    if (respRes->statusCode != 200) {
         return fail(ErrorCode::HttpStatusError,
                     "CompositeWebSearchEngine",
                     "SearXNG returned HTTP " + std::to_string(respRes->statusCode),
@@ -428,8 +552,9 @@ Result<std::vector<ports::WebSearchHit>> CompositeWebSearchEngine::searchViaDuck
     req.method = "GET";
     req.url = "https://html.duckduckgo.com/html/?q=" + encodedQuery;
     req.headers["Accept"] = "text/html,application/xhtml+xml";
+    req.headers["Accept-Language"] = "en-US,en;q=0.9";
     req.connectTimeoutMs = 8000;
-    req.transferTimeoutMs = 20000;
+    req.transferTimeoutMs = 15000;
     req.followRedirects = true;
     req.maxRedirects = 3;
 
@@ -437,10 +562,14 @@ Result<std::vector<ports::WebSearchHit>> CompositeWebSearchEngine::searchViaDuck
     if (!respRes) {
         return Unexpected(respRes.error());
     }
-    if (respRes->statusCode < 200 || respRes->statusCode >= 300) {
+    // Note: HTTP 202 on html.duckduckgo.com indicates anti-bot challenge on shared proxy exit IP!
+    if (respRes->statusCode != 200) {
         return fail(ErrorCode::HttpStatusError,
                     "CompositeWebSearchEngine",
-                    "DuckDuckGo HTML returned HTTP " + std::to_string(respRes->statusCode),
+                    "DuckDuckGo HTML returned HTTP " + std::to_string(respRes->statusCode) +
+                        (respRes->statusCode == 202
+                             ? " (shared proxy/TUN exit IP challenged by DuckDuckGo)"
+                             : ""),
                     respRes->statusCode);
     }
 
@@ -515,6 +644,117 @@ Result<std::vector<ports::WebSearchHit>> CompositeWebSearchEngine::searchViaDuck
         if (lxb_dom_collection_length(snipCol.get()) > 0U) {
             hit.snippet = nodeTextTrimmed(
                 lxb_dom_interface_node(lxb_dom_collection_element(snipCol.get(), 0)));
+        }
+
+        if (!hit.url.empty() && !hit.title.empty()) {
+            hits.push_back(std::move(hit));
+        }
+    }
+
+    return hits;
+}
+
+Result<std::vector<ports::WebSearchHit>> CompositeWebSearchEngine::searchViaBingHtml(
+    const std::string& encodedQuery,
+    const CancelToken& cancelToken) {
+    pal::HttpRequest req;
+    req.method = "GET";
+    req.url = "https://cn.bing.com/search?q=" + encodedQuery;
+    req.headers["Accept"] = "text/html,application/xhtml+xml";
+    req.headers["Accept-Language"] = "en-US,en;q=0.9,zh-CN;q=0.8";
+    req.connectTimeoutMs = 8000;
+    req.transferTimeoutMs = 15000;
+    req.followRedirects = true;
+    req.maxRedirects = 3;
+
+    auto respRes = httpClient_->execute(req, cancelToken);
+    if (!respRes) {
+        return Unexpected(respRes.error());
+    }
+    if (respRes->statusCode != 200) {
+        return fail(ErrorCode::HttpStatusError,
+                    "CompositeWebSearchEngine",
+                    "Bing HTML returned HTTP " + std::to_string(respRes->statusCode),
+                    respRes->statusCode);
+    }
+
+    UniqueLexborDoc doc(lxb_html_document_create());
+    if (!doc) {
+        return fail(ErrorCode::ExtractionFailed,
+                    "CompositeWebSearchEngine",
+                    "Failed allocating lexbor HTML document");
+    }
+
+    const lxb_status_t st = lxb_html_document_parse(
+        doc.get(),
+        reinterpret_cast<const lxb_char_t*>(respRes->body.data()),
+        respRes->body.size());
+    if (st != LXB_STATUS_OK) {
+        return fail(ErrorCode::ExtractionFailed,
+                    "CompositeWebSearchEngine",
+                    "Failed parsing Bing HTML response");
+    }
+
+    lxb_html_body_element_t* bodyEl = lxb_html_document_body_element(doc.get());
+    if (bodyEl == nullptr) {
+        return std::vector<ports::WebSearchHit>{};
+    }
+
+    UniqueLexborCollection algoCol(lxb_dom_collection_make(&doc->dom_document, 32));
+    if (!algoCol) {
+        return fail(ErrorCode::ExtractionFailed,
+                    "CompositeWebSearchEngine",
+                    "Failed allocating DOM collection");
+    }
+
+    lxb_dom_elements_by_class_name(lxb_dom_interface_element(bodyEl),
+                                   algoCol.get(),
+                                   reinterpret_cast<const lxb_char_t*>("b_algo"),
+                                   6U);
+
+    std::vector<ports::WebSearchHit> hits;
+    for (std::size_t i = 0; i < lxb_dom_collection_length(algoCol.get()); ++i) {
+        lxb_dom_element_t* itemEl = lxb_dom_collection_element(algoCol.get(), i);
+        if (itemEl == nullptr) {
+            continue;
+        }
+
+        UniqueLexborCollection h2Col(lxb_dom_collection_make(&doc->dom_document, 4));
+        lxb_dom_elements_by_tag_name(
+            itemEl, h2Col.get(), reinterpret_cast<const lxb_char_t*>("h2"), 2U);
+        if (lxb_dom_collection_length(h2Col.get()) == 0U) {
+            continue;
+        }
+
+        lxb_dom_element_t* h2El = lxb_dom_collection_element(h2Col.get(), 0);
+        UniqueLexborCollection aCol(lxb_dom_collection_make(&doc->dom_document, 4));
+        lxb_dom_elements_by_tag_name(
+            h2El, aCol.get(), reinterpret_cast<const lxb_char_t*>("a"), 1U);
+        if (lxb_dom_collection_length(aCol.get()) == 0U) {
+            continue;
+        }
+
+        lxb_dom_element_t* anchor = lxb_dom_collection_element(aCol.get(), 0);
+        std::size_t hrefLen = 0;
+        const lxb_char_t* rawHref = lxb_dom_element_get_attribute(
+            anchor, reinterpret_cast<const lxb_char_t*>("href"), 4U, &hrefLen);
+        if (rawHref == nullptr || hrefLen == 0U) {
+            continue;
+        }
+
+        ports::WebSearchHit hit;
+        hit.url = decodeBingTargetUrl(
+            std::string_view(reinterpret_cast<const char*>(rawHref), hrefLen));
+        hit.title = nodeTextTrimmed(lxb_dom_interface_node(anchor));
+
+        UniqueLexborCollection capCol(lxb_dom_collection_make(&doc->dom_document, 4));
+        lxb_dom_elements_by_class_name(itemEl,
+                                       capCol.get(),
+                                       reinterpret_cast<const lxb_char_t*>("b_caption"),
+                                       9U);
+        if (lxb_dom_collection_length(capCol.get()) > 0U) {
+            hit.snippet = nodeTextTrimmed(
+                lxb_dom_interface_node(lxb_dom_collection_element(capCol.get(), 0)));
         }
 
         if (!hit.url.empty() && !hit.title.empty()) {

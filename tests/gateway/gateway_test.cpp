@@ -58,11 +58,17 @@ TEST(AnthropicLlmClientTest, EnforcesHttpsDisablesRedirectsAndParsesToolUse) {
     ASSERT_FALSE(redirRes.has_value());
     EXPECT_EQ(redirRes.error().code, ErrorCode::HttpStatusError);
 
-    // 429 transient retry -> succeeds on 2nd attempt with valid emit_search_plan tool_use
+    // 429 transient retry -> succeeds on 2nd attempt with thinking + emit_search_plan tool_use
     const std::string validPlanBody = R"JSON({
       "id": "msg_1",
       "type": "message",
+      "stop_reason": "tool_use",
+      "usage": {"input_tokens": 320, "output_tokens": 580},
       "content": [
+        {
+          "type": "thinking",
+          "thinking": "Reasoning about non-overlapping C++ and Linux kernel deep-dive topics..."
+        },
         {
           "type": "tool_use",
           "name": "emit_search_plan",
@@ -143,6 +149,35 @@ TEST(CompositeWebSearchEngineTest, FallsBackFromSearxngDecodesDdgAndWeightsAutho
     EXPECT_EQ((*hitsRes)[1].authorityWeight, 20);
     EXPECT_EQ((*hitsRes)[2].url, "https://blog.example.org/cpp-post");
     EXPECT_EQ((*hitsRes)[2].authorityWeight, 0);
+
+    // Also verify DuckDuckGo HTTP 202 (proxy exit IP challenged) falls back cleanly to Bing HTML
+    pal::HttpResponse ddg202;
+    ddg202.statusCode = 202;
+    ddg202.body = "<html><body>Challenge</body></html>";
+
+    pal::HttpResponse bing200;
+    bing200.statusCode = 200;
+    // u=a1aHR0cHM6Ly9tYW43Lm9yZy9saW51eC9tYW4tcGFnZXMvbWFuNy9lcG9sbC43Lmh0bWw decodes to
+    // https://man7.org/linux/man-pages/man7/epoll.7.html
+    bing200.body = R"HTML(
+    <html><body><ol id="b_results">
+      <li class="b_algo">
+        <h2><a href="https://www.bing.com/ck/a?p=1&amp;u=a1aHR0cHM6Ly9tYW43Lm9yZy9saW51eC9tYW4tcGFnZXMvbWFuNy9lcG9sbC43Lmh0bWw&amp;ntb=1">epoll(7) man page</a></h2>
+        <div class="b_caption"><p>Linux I/O event notification facility</p></div>
+      </li>
+    </ol></body></html>
+    )HTML";
+
+    EXPECT_CALL(*http, execute(_, _))
+        .WillOnce(Return(ddg202))
+        .WillOnce(Return(bing200));
+
+    domain::SearchConfig defaultSearchCfg;
+    auto bingHits = engine.search("epoll man7", defaultSearchCfg, 5, CancelToken{});
+    ASSERT_TRUE(bingHits.has_value()) << bingHits.error().message;
+    ASSERT_EQ(bingHits->size(), 1U);
+    EXPECT_EQ((*bingHits)[0].url, "https://man7.org/linux/man-pages/man7/epoll.7.html");
+    EXPECT_EQ((*bingHits)[0].authorityWeight, 40);
 }
 
 TEST(LexborContentExtractorTest, StripsNoiseAndPreservesInlineCodeMarkers) {

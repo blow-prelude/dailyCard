@@ -45,7 +45,9 @@ void SpdlogLogger::initWithCacheDir(const std::filesystem::path& cacheDir,
         }
         if (!sinks.empty()) {
             logger_ = std::make_shared<spdlog::logger>("dailycard", sinks.begin(), sinks.end());
-            logger_->set_level(spdlog::level::trace);
+            logger_->set_level(spdlog::level::debug);
+            // Flush immediately on debug and above so `tail -f dailycard.log` works in real time.
+            logger_->flush_on(spdlog::level::debug);
             logger_->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] %v");
         }
     } catch (...) {

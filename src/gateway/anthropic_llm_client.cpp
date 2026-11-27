@@ -2,7 +2,9 @@
 
 #include "dailycard/domain/card_text_policy.hpp"
 #include <cctype>
+#include <cstdlib>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <sstream>
 #include <thread>
 
@@ -67,23 +69,96 @@ std::string formatExcludedFingerprints(
     return oss.str();
 }
 
-const nlohmann::json* findToolUseInput(const nlohmann::json& respRoot,
-                                       std::string_view expectedToolName) {
+// Compatible with native Anthropic tool_use, reasoning models (thinking + tool_use),
+// stringified tool_use.input adapters, and text-block JSON fallback.
+std::optional<nlohmann::json> extractStructuredToolPayload(const nlohmann::json& respRoot,
+                                                           std::string_view expectedToolName) {
     if (!respRoot.is_object() || !respRoot.contains("content") ||
         !respRoot["content"].is_array()) {
-        return nullptr;
+        return std::nullopt;
     }
+
+    // Pass 1: Look for exact tool_use block (skipping any preceding thinking blocks)
     for (const auto& block : respRoot["content"]) {
         if (!block.is_object()) {
             continue;
         }
         if (block.value("type", std::string{}) == "tool_use" &&
             block.value("name", std::string{}) == expectedToolName &&
-            block.contains("input") && block["input"].is_object()) {
-            return &block["input"];
+            block.contains("input")) {
+            if (block["input"].is_object()) {
+                return std::optional<nlohmann::json>(std::in_place, block["input"]);
+            }
+            if (block["input"].is_string()) {
+                auto parsed = nlohmann::json::parse(
+                    block["input"].get<std::string>(), nullptr, false);
+                if (!parsed.is_discarded() && parsed.is_object()) {
+                    return std::optional<nlohmann::json>(std::in_place, std::move(parsed));
+                }
+            }
         }
     }
-    return nullptr;
+
+    // Pass 2: Fallback if an Anthropic-compatible gateway emitted JSON inside a text block
+    for (const auto& block : respRoot["content"]) {
+        if (!block.is_object() || block.value("type", std::string{}) != "text" ||
+            !block.contains("text") || !block["text"].is_string()) {
+            continue;
+        }
+        const std::string txt = block["text"].get<std::string>();
+        const auto firstBrace = txt.find('{');
+        const auto lastBrace = txt.rfind('}');
+        if (firstBrace != std::string::npos && lastBrace != std::string::npos &&
+            lastBrace > firstBrace) {
+            auto parsed = nlohmann::json::parse(
+                txt.substr(firstBrace, lastBrace - firstBrace + 1U), nullptr, false);
+            if (!parsed.is_discarded() && parsed.is_object()) {
+                return std::optional<nlohmann::json>(std::in_place, std::move(parsed));
+            }
+        }
+    }
+
+    return std::nullopt;
+}
+
+std::string summarizeResponseDiagnostics(const nlohmann::json& respRoot) {
+    if (!respRoot.is_object()) {
+        return "non-object response";
+    }
+    const std::string stopReason = respRoot.value("stop_reason", std::string{"unknown"});
+    int inTok = 0;
+    int outTok = 0;
+    if (respRoot.contains("usage") && respRoot["usage"].is_object()) {
+        inTok = respRoot["usage"].value("input_tokens", 0);
+        outTok = respRoot["usage"].value("output_tokens", 0);
+    }
+    std::string blockTypes;
+    if (respRoot.contains("content") && respRoot["content"].is_array()) {
+        for (const auto& b : respRoot["content"]) {
+            if (b.is_object()) {
+                if (!blockTypes.empty()) blockTypes += ",";
+                blockTypes += b.value("type", std::string{"?"});
+            }
+        }
+    }
+    return "stop_reason=" + stopReason + ", usage=" + std::to_string(inTok) + "->" +
+           std::to_string(outTok) + ", blocks=[" + blockTypes + "]";
+}
+
+std::optional<int> parseStepIndexField(const nlohmann::json& cNode) {
+    if (!cNode.contains("stepIndex")) {
+        return std::nullopt;
+    }
+    if (cNode["stepIndex"].is_number_integer()) {
+        return cNode["stepIndex"].get<int>();
+    }
+    if (cNode["stepIndex"].is_string()) {
+        const auto s = cNode["stepIndex"].get<std::string>();
+        if (!s.empty() && std::isdigit(static_cast<unsigned char>(s[0])) != 0) {
+            return std::atoi(s.c_str());
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace
@@ -145,7 +220,7 @@ Result<pal::HttpResponse> AnthropicLlmClient::postMessagesJson(
     req.headers["anthropic-version"] = "2023-06-01";
     req.headers["content-type"] = "application/json";
     req.body = requestBodyJson;
-    req.connectTimeoutMs = 8000;
+    req.connectTimeoutMs = 10000;
     req.transferTimeoutMs = transferTimeoutMs;
     // Security policy: NEVER follow redirects on requests carrying x-api-key!
     req.followRedirects = false;
@@ -154,12 +229,30 @@ Result<pal::HttpResponse> AnthropicLlmClient::postMessagesJson(
     for (int attempt = 0; attempt < 2; ++attempt) {
         auto respRes = httpClient_->execute(req, cancelToken);
         if (!respRes) {
+            if (logger_ != nullptr) {
+                logger_->log(pal::LogLevel::Warn,
+                             "AnthropicLlmClient",
+                             "Transport error calling " + req.url + ": " +
+                                 respRes.error().message);
+            }
             return Unexpected(respRes.error());
         }
 
         const int status = respRes->statusCode;
         if (status >= 200 && status < 300) {
             return respRes;
+        }
+
+        // Compatibility fallback: if a strict non-thinking gateway rejects the `thinking` field with HTTP 400,
+        // strip `thinking` from JSON body and immediately retry once.
+        if (status == 400 && attempt == 0 && respRes->body.find("thinking") != std::string::npos) {
+            auto retryJson = nlohmann::json::parse(req.body, nullptr, false);
+            if (!retryJson.is_discarded() && retryJson.is_object() &&
+                retryJson.contains("thinking")) {
+                retryJson.erase("thinking");
+                req.body = retryJson.dump();
+                continue;
+            }
         }
 
         if (status == 401 || status == 403) {
@@ -174,6 +267,12 @@ Result<pal::HttpResponse> AnthropicLlmClient::postMessagesJson(
             (status == 500 || status == 502 || status == 503 || status == 529);
 
         if ((isRateLimit || isTransientServer) && attempt == 0) {
+            if (logger_ != nullptr) {
+                logger_->log(pal::LogLevel::Warn,
+                             "AnthropicLlmClient",
+                             "Transient HTTP " + std::to_string(status) +
+                                 " from LLM endpoint, retrying once...");
+            }
             if (!sleepCancellable(retryBackoff_, cancelToken)) {
                 return fail(ErrorCode::Cancelled,
                             "AnthropicLlmClient",
@@ -215,17 +314,24 @@ Result<domain::ConnectionTestReport> AnthropicLlmClient::testConnection(
 
     nlohmann::json payload = {
         {"model", model},
-        {"max_tokens", 8},
+        {"max_tokens", 32},
         {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "ping"}}})}
     };
 
-    auto respRes = postMessagesJson(cfg, payload.dump(), 15000, cancelToken);
+    auto respRes = postMessagesJson(cfg, payload.dump(), 20000, cancelToken);
     if (!respRes) {
         if (respRes.error().code == ErrorCode::Cancelled ||
             respRes.error().code == ErrorCode::InvalidArgument) {
             return Unexpected(respRes.error());
         }
         return domain::ConnectionTestReport{false, 0, respRes.error().message};
+    }
+
+    if (logger_ != nullptr) {
+        logger_->log(pal::LogLevel::Info,
+                     "AnthropicLlmClient",
+                     "Connection probe succeeded for model='" + model + "' in " +
+                         std::to_string(respRes->elapsedMs) + "ms");
     }
 
     return domain::ConnectionTestReport{
@@ -268,19 +374,28 @@ Result<std::vector<domain::SearchTopicPlan>> AnthropicLlmClient::planTopics(
 
     const std::string userMsg =
         "请根据系统提示词规划 4 个互不重叠的 C++ / Linux 深水区检索主题（其中第 4 个作为备选），"
-        "严禁与以下【已学与在途主题清单】重复：\n" +
+        "每个主题给出 1~2 条精炼的 2~4 词搜索短语（例如 \"cppreference memory_order\"、\"man7 sigaction\"、\"linux epoll ET\"，切勿写超过 5 个词的长句！），"
+        "严禁与以下【已学与在途主题清单】重复，直接调用 emit_search_plan 工具输出：\n" +
         formatExcludedFingerprints(excludedFingerprints);
 
     nlohmann::json reqBody = {
         {"model", model},
-        {"max_tokens", 1024},
+        {"max_tokens", 4096},
+        {"thinking", {{"type", "disabled"}}},
         {"system", promptTemplate},
         {"tools", nlohmann::json::array({toolSchema})},
         {"tool_choice", {{"type", "tool"}, {"name", "emit_search_plan"}}},
         {"messages", nlohmann::json::array({{{"role", "user"}, {"content", userMsg}}})}
     };
 
-    auto respRes = postMessagesJson(cfg, reqBody.dump(), 45000, cancelToken);
+    if (logger_ != nullptr) {
+        logger_->log(pal::LogLevel::Info,
+                     "AnthropicLlmClient",
+                     "Calling planTopics (model=" + model + ", max_tokens=4096, excluded=" +
+                         std::to_string(excludedFingerprints.size()) + ")");
+    }
+
+    auto respRes = postMessagesJson(cfg, reqBody.dump(), 90000, cancelToken);
     if (!respRes) {
         return Unexpected(respRes.error());
     }
@@ -292,12 +407,20 @@ Result<std::vector<domain::SearchTopicPlan>> AnthropicLlmClient::planTopics(
                     "Invalid JSON in Anthropic planTopics response");
     }
 
-    const nlohmann::json* inputObj = findToolUseInput(root, "emit_search_plan");
-    if (inputObj == nullptr || !inputObj->contains("topics") ||
+    const std::string diag = summarizeResponseDiagnostics(root);
+    if (logger_ != nullptr) {
+        logger_->log(pal::LogLevel::Info,
+                     "AnthropicLlmClient",
+                     "planTopics completed in " + std::to_string(respRes->elapsedMs) +
+                         "ms (" + diag + ")");
+    }
+
+    const auto inputObj = extractStructuredToolPayload(root, "emit_search_plan");
+    if (!inputObj.has_value() || !inputObj->contains("topics") ||
         !(*inputObj)["topics"].is_array()) {
         return fail(ErrorCode::LlmProtocolError,
                     "AnthropicLlmClient",
-                    "Missing emit_search_plan tool_use block");
+                    "Missing emit_search_plan tool_use block (" + diag + ")");
     }
 
     std::vector<domain::SearchTopicPlan> plans;
@@ -383,17 +506,24 @@ Result<std::vector<domain::CardGroup>> AnthropicLlmClient::synthesizeGroups(
                       {"properties",
                        {{"id", {{"type", "string"}}},
                         {"stepIndex", {{"type", "integer"}, {"minimum", 1}, {"maximum", 3}}},
-                        {"title", {{"type", "string"}}},
-                        {"body", {{"type", "string"}}},
+                        {"title",
+                         {{"type", "string"},
+                          {"description", "具体追问式标题，总字符数 <= 45（英文按单字母计）"}}},
+                        {"body",
+                         {{"type", "string"},
+                          {"description",
+                           "2~3 句高密度机制干货，总字符数（每个英文字母均算 1 字符！）严格控制在 90~140 字符之间，严禁超过 170 字符"}}},
                         {"topicKey", {{"type", "string"}}},
                         {"sourceUrl", {{"type", "string"}}}}}}}}}}}}}}}}}}}};
 
     std::ostringstream userMsg;
-    userMsg << "请严格依据下方按组绑定的权威网页证据生成 3 组×3 张递进卡片。\n"
-            << "硬性要求：\n"
-            << "1. 第 i 组输出必须对应【证据组 i】，且该组每张卡的 `sourceUrl` 必须原样取自该证据组列出的 URL 白名单。\n"
-            << "2. 标题控制在 55 字符以内（硬上限 60 码点）；正文剥离格式符后严格控制在 130~195 字（硬上限 200 码点，下限 50 码点）。\n"
-            << "3. 严禁与【已学与在途主题清单】重复：\n"
+    userMsg << "请严格依据下方按组绑定的权威网页证据生成 3 组×3 张递进卡片，并调用 emit_curated_card_groups 输出。\n"
+            << "硬性校验规则（违背任意一条整批将入库失败）：\n"
+            << "1. 第 i 组输出必须对应【证据组 i】，且该组每张卡的 `sourceUrl` 必须与该证据组给出的 URL 完全逐字符一致。\n"
+            << "2. 系统按 UTF-8 码点硬性统计长度（注意：每个英文字母、下划线、冒号、空格均单独计为 1 个字符！例如 `std::memory_order_acquire` 独占 25 个字符！）：\n"
+            << "   - `title`：精炼追问句式，总长度控制在 15~45 个字符（硬上限 60 字符）；\n"
+            << "   - `body`：仅写 2~3 句最核心因果与机制，中文汉字控制在 **80~115 字以内**，使加上英文符号后的总字符数稳定落在 **100~155 字符**（硬上限 200 字符，宁短勿长！）。\n"
+            << "3. 严禁与【已学与在途主题清单】重复，9 张卡的 `id`、`topicKey`、`title` 必须互不相同：\n"
             << formatExcludedFingerprints(excludedFingerprints) << "\n";
 
     for (std::size_t i = 0; i < evidenceBundles.size(); ++i) {
@@ -411,6 +541,7 @@ Result<std::vector<domain::CardGroup>> AnthropicLlmClient::synthesizeGroups(
     nlohmann::json reqBody = {
         {"model", model},
         {"max_tokens", 4096},
+        {"thinking", {{"type", "disabled"}}},
         {"system", promptTemplate},
         {"tools", nlohmann::json::array({toolSchema})},
         {"tool_choice", {{"type", "tool"}, {"name", "emit_curated_card_groups"}}},
@@ -418,7 +549,13 @@ Result<std::vector<domain::CardGroup>> AnthropicLlmClient::synthesizeGroups(
          nlohmann::json::array({{{"role", "user"}, {"content", userMsg.str()}}})}
     };
 
-    auto respRes = postMessagesJson(cfg, reqBody.dump(), 60000, cancelToken);
+    if (logger_ != nullptr) {
+        logger_->log(pal::LogLevel::Info,
+                     "AnthropicLlmClient",
+                     "Calling synthesizeGroups (model=" + model + ", max_tokens=8192)");
+    }
+
+    auto respRes = postMessagesJson(cfg, reqBody.dump(), 120000, cancelToken);
     if (!respRes) {
         return Unexpected(respRes.error());
     }
@@ -430,12 +567,20 @@ Result<std::vector<domain::CardGroup>> AnthropicLlmClient::synthesizeGroups(
                     "Invalid JSON in Anthropic synthesizeGroups response");
     }
 
-    const nlohmann::json* inputObj = findToolUseInput(root, "emit_curated_card_groups");
-    if (inputObj == nullptr || !inputObj->contains("groups") ||
+    const std::string diag = summarizeResponseDiagnostics(root);
+    if (logger_ != nullptr) {
+        logger_->log(pal::LogLevel::Info,
+                     "AnthropicLlmClient",
+                     "synthesizeGroups completed in " + std::to_string(respRes->elapsedMs) +
+                         "ms (" + diag + ")");
+    }
+
+    const auto inputObj = extractStructuredToolPayload(root, "emit_curated_card_groups");
+    if (!inputObj.has_value() || !inputObj->contains("groups") ||
         !(*inputObj)["groups"].is_array()) {
         return fail(ErrorCode::LlmProtocolError,
                     "AnthropicLlmClient",
-                    "Missing emit_curated_card_groups tool_use block");
+                    "Missing emit_curated_card_groups tool_use block (" + diag + ")");
     }
 
     std::vector<domain::CardGroup> outGroups;
@@ -453,8 +598,9 @@ Result<std::vector<domain::CardGroup>> AnthropicLlmClient::synthesizeGroups(
         grp.domain = gNode["domain"].get<std::string>();
 
         for (const auto& cNode : gNode["cards"]) {
+            const auto stepIdxOpt = cNode.is_object() ? parseStepIndexField(cNode) : std::nullopt;
             if (!cNode.is_object() || !cNode.contains("id") || !cNode["id"].is_string() ||
-                !cNode.contains("stepIndex") || !cNode["stepIndex"].is_number_integer() ||
+                !stepIdxOpt.has_value() ||
                 !cNode.contains("title") || !cNode["title"].is_string() ||
                 !cNode.contains("body") || !cNode["body"].is_string() ||
                 !cNode.contains("topicKey") || !cNode["topicKey"].is_string() ||
@@ -468,8 +614,8 @@ Result<std::vector<domain::CardGroup>> AnthropicLlmClient::synthesizeGroups(
             card.id = cNode["id"].get<std::string>();
             card.groupId = grp.groupId;
             card.domain = grp.domain;
-            card.stepIndex = cNode["stepIndex"].get<int>();
-            card.stepTotal = cNode.value("stepTotal", 3);
+            card.stepIndex = *stepIdxOpt;
+            card.stepTotal = 3;
             card.title = cNode["title"].get<std::string>();
             card.body = cNode["body"].get<std::string>();
             card.topicKey = cNode["topicKey"].get<std::string>();

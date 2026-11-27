@@ -3,6 +3,7 @@
 #include "dailycard/domain/card_text_policy.hpp"
 #include "domain/card_batch_validator.hpp"
 #include <algorithm>
+#include <chrono>
 #include <set>
 #include <string>
 #include <utility>
@@ -56,6 +57,9 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
         return Unexpected(excludedRes.error());
     }
 
+    logInfo("[Step 1/4] Planning candidate C++/Linux topics (excluded fingerprints: " +
+            std::to_string(excludedRes->size()) + ")");
+
     auto topicsRes = llmClient_->planTopics(
         settings.llm, promptRes->content, *excludedRes, cancelToken);
     if (!topicsRes) {
@@ -66,6 +70,9 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
                     "CuratorPipeline",
                     "planTopics returned fewer than 3 candidate topics");
     }
+
+    logInfo("[Step 2/4] Gathering authoritative web evidence across " +
+            std::to_string(topicsRes->size()) + " planned topics");
 
     std::vector<ports::TopicEvidenceBundle> evidenceBundles;
     evidenceBundles.reserve(kRequiredTopicCount);
@@ -154,8 +161,9 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
             if (CardTextPolicy::trimAsciiWhitespace(extracted.content).empty()) {
                 continue;
             }
-            // Bind canonical hit URL so sourceUrl verification matches deterministically.
             extracted.url = hit.url;
+            logInfo("Extracted reference doc (" + std::to_string(extracted.content.size()) +
+                    " bytes) from " + extracted.url);
             globalUsedUrls.insert(extracted.url);
             bundle.documents.push_back(std::move(extracted));
         }
@@ -177,25 +185,61 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
                         " of 3 required topics obtained verified documents");
     }
 
-    auto rawGroupsRes = llmClient_->synthesizeGroups(
-        settings.llm, promptRes->content, evidenceBundles, *excludedRes, cancelToken);
-    if (!rawGroupsRes) {
-        return Unexpected(rawGroupsRes.error());
+    logInfo("[Step 3/4] Synthesizing 3x3 progressive card groups from verified web evidence");
+
+    std::string effectivePrompt = promptRes->content;
+    Error lastValidationError{};
+
+    for (int synthAttempt = 0; synthAttempt < 2; ++synthAttempt) {
+        auto rawGroupsRes = llmClient_->synthesizeGroups(
+            settings.llm, effectivePrompt, evidenceBundles, *excludedRes, cancelToken);
+        if (!rawGroupsRes) {
+            return Unexpected(rawGroupsRes.error());
+        }
+
+        // Namespace LLM-emitted groupId/cardId with batch epoch ms so short IDs ("g1") never collide across batches.
+        const auto batchEpochMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
+        const std::string idPrefix = "b" + std::to_string(batchEpochMs) + "-";
+        auto namespacedGroups = std::move(*rawGroupsRes);
+        for (auto& g : namespacedGroups) {
+            if (!g.groupId.empty()) {
+                g.groupId = idPrefix + g.groupId;
+            }
+            for (auto& c : g.cards) {
+                if (!c.id.empty()) {
+                    c.id = idPrefix + c.id;
+                }
+                c.groupId = g.groupId;
+            }
+        }
+
+        auto validatedRes = CardBatchValidator::validateAndNormalizeBatch(
+            namespacedGroups, evidenceBundles, *excludedRes);
+        if (validatedRes) {
+            logInfo("[Step 4/4] Validation passed; persisting 9 new cards to SQLite buffer");
+            auto appendRes = cardRepo_->appendCardGroups(*validatedRes);
+            if (!appendRes) {
+                return Unexpected(appendRes.error());
+            }
+            logInfo("Successfully curated and appended 3 card groups (9 cards)");
+            return VoidResult::ok();
+        }
+
+        lastValidationError = validatedRes.error();
+        if (synthAttempt == 0 && !cancelToken.isCancelled()) {
+            logWarn("Batch validation failed on attempt 1 (" + lastValidationError.message +
+                    "), retrying synthesis once with strict correction hint...");
+            effectivePrompt =
+                promptRes->content +
+                "\n\n【上一轮输出校验失败修正指令】上一轮生成因以下原因未通过硬校验：" +
+                lastValidationError.message +
+                "。请务必缩短过长卡片正文（确保每张卡总字符数严格 <= 170）、修正标题长度（<= 55）并仅使用对应证据组白名单内的 sourceUrl！";
+        }
     }
 
-    auto validatedRes = CardBatchValidator::validateAndNormalizeBatch(
-        *rawGroupsRes, evidenceBundles, *excludedRes);
-    if (!validatedRes) {
-        return Unexpected(validatedRes.error());
-    }
-
-    auto appendRes = cardRepo_->appendCardGroups(*validatedRes);
-    if (!appendRes) {
-        return Unexpected(appendRes.error());
-    }
-
-    logInfo("Successfully curated and appended 3 card groups (9 cards)");
-    return VoidResult::ok();
+    return Unexpected(lastValidationError);
 }
 
 } // namespace dailycard::domain

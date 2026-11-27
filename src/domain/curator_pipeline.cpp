@@ -1,0 +1,201 @@
+#include "domain/curator_pipeline.hpp"
+
+#include "dailycard/domain/card_text_policy.hpp"
+#include "domain/card_batch_validator.hpp"
+#include <algorithm>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace dailycard::domain {
+
+CuratorPipeline::CuratorPipeline(std::shared_ptr<ports::ICardRepository> cardRepo,
+                                 std::shared_ptr<ports::IPromptStore> promptStore,
+                                 std::shared_ptr<ports::ILlmClient> llmClient,
+                                 std::shared_ptr<ports::IWebSearchEngine> searchEngine,
+                                 std::shared_ptr<ports::IContentExtractor> contentExtractor,
+                                 std::shared_ptr<pal::ILogger> logger)
+    : cardRepo_(std::move(cardRepo)),
+      promptStore_(std::move(promptStore)),
+      llmClient_(std::move(llmClient)),
+      searchEngine_(std::move(searchEngine)),
+      contentExtractor_(std::move(contentExtractor)),
+      logger_(std::move(logger)) {}
+
+void CuratorPipeline::logInfo(std::string_view msg) const noexcept {
+    if (logger_ != nullptr) {
+        logger_->log(pal::LogLevel::Info, "CuratorPipeline", msg);
+    }
+}
+
+void CuratorPipeline::logWarn(std::string_view msg) const noexcept {
+    if (logger_ != nullptr) {
+        logger_->log(pal::LogLevel::Warn, "CuratorPipeline", msg);
+    }
+}
+
+VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
+                                     const CancelToken& cancelToken) {
+    if (cancelToken.isCancelled()) {
+        return fail(ErrorCode::Cancelled, "CuratorPipeline", "Cancelled before pipeline start");
+    }
+    if (!settings.llm.isConfigured()) {
+        return fail(ErrorCode::InvalidArgument,
+                    "CuratorPipeline",
+                    "LLM configuration is incomplete");
+    }
+
+    auto promptRes = promptStore_->loadPrompt();
+    if (!promptRes) {
+        return Unexpected(promptRes.error());
+    }
+
+    auto excludedRes = cardRepo_->listAllTopicFingerprints();
+    if (!excludedRes) {
+        return Unexpected(excludedRes.error());
+    }
+
+    auto topicsRes = llmClient_->planTopics(
+        settings.llm, promptRes->content, *excludedRes, cancelToken);
+    if (!topicsRes) {
+        return Unexpected(topicsRes.error());
+    }
+    if (topicsRes->size() < kRequiredTopicCount) {
+        return fail(ErrorCode::LlmProtocolError,
+                    "CuratorPipeline",
+                    "planTopics returned fewer than 3 candidate topics");
+    }
+
+    std::vector<ports::TopicEvidenceBundle> evidenceBundles;
+    evidenceBundles.reserve(kRequiredTopicCount);
+    std::set<std::string> globalUsedUrls;
+    bool anySearchHitFound = false;
+
+    for (const auto& topicPlan : *topicsRes) {
+        if (evidenceBundles.size() >= kRequiredTopicCount) {
+            break;
+        }
+        if (cancelToken.isCancelled()) {
+            return fail(ErrorCode::Cancelled, "CuratorPipeline", "Cancelled during topic search");
+        }
+
+        std::vector<ports::WebSearchHit> candidateHits;
+        std::set<std::string> topicSeenUrls;
+        std::size_t queriesRun = 0;
+
+        for (const auto& rawQuery : topicPlan.searchQueries) {
+            if (queriesRun >= 2U) {
+                break;
+            }
+            const auto q = CardTextPolicy::trimAsciiWhitespace(rawQuery);
+            if (q.empty()) {
+                continue;
+            }
+            ++queriesRun;
+
+            auto hitsRes =
+                searchEngine_->search(q, settings.search, kMaxHitsPerQuery, cancelToken);
+            if (!hitsRes) {
+                if (hitsRes.error().code == ErrorCode::Cancelled) {
+                    return Unexpected(hitsRes.error());
+                }
+                logWarn("Search query failed for '" + q + "': " + hitsRes.error().message);
+                continue;
+            }
+
+            for (auto& hit : *hitsRes) {
+                const auto cleanUrl = CardTextPolicy::trimAsciiWhitespace(hit.url);
+                if (cleanUrl.empty() || globalUsedUrls.count(cleanUrl) > 0 ||
+                    !topicSeenUrls.insert(cleanUrl).second) {
+                    continue;
+                }
+                hit.url = cleanUrl;
+                candidateHits.push_back(std::move(hit));
+            }
+        }
+
+        if (candidateHits.empty()) {
+            logWarn("No search hits obtained for topic: " + topicPlan.focusSummary);
+            continue;
+        }
+        anySearchHitFound = true;
+
+        std::stable_sort(candidateHits.begin(),
+                         candidateHits.end(),
+                         [](const ports::WebSearchHit& a, const ports::WebSearchHit& b) {
+                             return a.authorityWeight > b.authorityWeight;
+                         });
+
+        ports::TopicEvidenceBundle bundle;
+        bundle.topic = topicPlan;
+
+        for (const auto& hit : candidateHits) {
+            if (bundle.documents.size() >= kMaxDocsPerTopic) {
+                break;
+            }
+            if (cancelToken.isCancelled()) {
+                return fail(ErrorCode::Cancelled,
+                            "CuratorPipeline",
+                            "Cancelled during content extraction");
+            }
+
+            auto docRes =
+                contentExtractor_->fetchAndExtract(hit.url, kMaxExtractChars, cancelToken);
+            if (!docRes) {
+                if (docRes.error().code == ErrorCode::Cancelled) {
+                    return Unexpected(docRes.error());
+                }
+                logWarn("Extraction failed for " + hit.url + ": " + docRes.error().message);
+                continue;
+            }
+
+            auto extracted = std::move(*docRes);
+            if (CardTextPolicy::trimAsciiWhitespace(extracted.content).empty()) {
+                continue;
+            }
+            // Bind canonical hit URL so sourceUrl verification matches deterministically.
+            extracted.url = hit.url;
+            globalUsedUrls.insert(extracted.url);
+            bundle.documents.push_back(std::move(extracted));
+        }
+
+        if (bundle.documents.empty()) {
+            logWarn("All candidate URLs failed extraction for topic: " + topicPlan.focusSummary);
+            continue;
+        }
+
+        evidenceBundles.push_back(std::move(bundle));
+    }
+
+    if (evidenceBundles.size() < kRequiredTopicCount) {
+        return fail(anySearchHitFound ? ErrorCode::ExtractionFailed
+                                      : ErrorCode::SearchEmptyResult,
+                    "CuratorPipeline",
+                    "Insufficient authoritative web evidence: only " +
+                        std::to_string(evidenceBundles.size()) +
+                        " of 3 required topics obtained verified documents");
+    }
+
+    auto rawGroupsRes = llmClient_->synthesizeGroups(
+        settings.llm, promptRes->content, evidenceBundles, *excludedRes, cancelToken);
+    if (!rawGroupsRes) {
+        return Unexpected(rawGroupsRes.error());
+    }
+
+    auto validatedRes = CardBatchValidator::validateAndNormalizeBatch(
+        *rawGroupsRes, evidenceBundles, *excludedRes);
+    if (!validatedRes) {
+        return Unexpected(validatedRes.error());
+    }
+
+    auto appendRes = cardRepo_->appendCardGroups(*validatedRes);
+    if (!appendRes) {
+        return Unexpected(appendRes.error());
+    }
+
+    logInfo("Successfully curated and appended 3 card groups (9 cards)");
+    return VoidResult::ok();
+}
+
+} // namespace dailycard::domain

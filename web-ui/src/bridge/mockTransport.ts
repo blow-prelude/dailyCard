@@ -178,6 +178,7 @@ export class MockBridgeTransport implements IBridgeTransport {
   public readonly mode = 'mock' as const;
   private listeners = new Set<ServerEventListener>();
   private state: PersistedMockState;
+  private stateVersion = 0;
   private isReplenishing = false;
   private lastSyncError: string | null = null;
   private channel: BroadcastChannel | null = null;
@@ -270,6 +271,7 @@ export class MockBridgeTransport implements IBridgeTransport {
     }
 
     return {
+      stateVersion: ++this.stateVersion,
       cycleId: this.state.cycleId,
       checkedInToday: this.state.checkedInToday,
       pillState,

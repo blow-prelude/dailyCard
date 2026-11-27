@@ -16,6 +16,7 @@ export interface CardDto {
 }
 
 export interface ShellSnapshot {
+  stateVersion?: number;
   cycleId: string;
   checkedInToday: boolean;
   pillState: PillVisualState;

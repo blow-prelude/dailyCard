@@ -88,6 +88,13 @@ export class AppStore {
   }
 
   private updateSnapshot(next: ShellSnapshot): void {
+    if (
+      this.snapshot?.stateVersion !== undefined &&
+      next.stateVersion !== undefined &&
+      next.stateVersion < this.snapshot.stateVersion
+    ) {
+      return;
+    }
     this.snapshot = next;
     this.applyTheme(next.theme);
     for (const listener of this.snapshotListeners) {

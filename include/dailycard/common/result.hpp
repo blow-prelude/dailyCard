@@ -19,6 +19,7 @@ enum class ErrorCode {
     SeedDataCorrupted,
 
     NetworkUnreachable,
+    ConnectionNotEstablished, // Transport failed before the HTTP request was sent.
     HttpStatusError,
     SearchEmptyResult,
     ExtractionFailed,
@@ -48,6 +49,8 @@ inline const char* errorCodeName(ErrorCode code) noexcept {
             return "SeedDataCorrupted";
         case ErrorCode::NetworkUnreachable:
             return "NetworkUnreachable";
+        case ErrorCode::ConnectionNotEstablished:
+            return "ConnectionNotEstablished";
         case ErrorCode::HttpStatusError:
             return "HttpStatusError";
         case ErrorCode::SearchEmptyResult:

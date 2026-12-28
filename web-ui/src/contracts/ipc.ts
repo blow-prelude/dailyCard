@@ -88,6 +88,10 @@ export interface RpcMethodMap {
     params: { openCard?: boolean };
     result: ShellSnapshot;
   };
+  'shell.beginPillDrag': {
+    params: { x: number; y: number };
+    result: { captured: boolean };
+  };
   'shell.movePillBy': {
     params: { dx: number; dy: number };
     result: { ok: boolean };

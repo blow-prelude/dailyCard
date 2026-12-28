@@ -101,6 +101,171 @@ TEST(AnthropicLlmClientTest, EnforcesHttpsDisablesRedirectsAndParsesToolUse) {
     EXPECT_EQ((*planRes)[0].searchQueries[0], "cppreference noexcept");
 }
 
+TEST(AnthropicLlmClientTest, RetriesOnlyBeforeSendingTheModelRequest) {
+    auto http = std::make_shared<MockHttpClient>();
+    AnthropicLlmClient client(http, nullptr, std::chrono::milliseconds(1));
+    domain::LlmConfig config{"https://model.example.org", "fixture", "test-model"};
+    pal::HttpResponse success;
+    success.statusCode = 200;
+    EXPECT_CALL(*http, execute(_, _))
+        .WillOnce(Return(Result<pal::HttpResponse>(
+            fail(ErrorCode::ConnectionNotEstablished, "test", "connect timed out"))))
+        .WillOnce(Return(success));
+    auto recovered = client.testConnection(config, {});
+    ASSERT_TRUE(recovered);
+    EXPECT_TRUE(recovered->ok);
+
+    EXPECT_CALL(*http, execute(_, _))
+        .WillOnce(Return(Result<pal::HttpResponse>(
+            fail(ErrorCode::NetworkUnreachable, "test", "response timed out"))));
+    auto ambiguous = client.testConnection(config, {});
+    ASSERT_TRUE(ambiguous);
+    EXPECT_FALSE(ambiguous->ok);
+}
+
+TEST(AnthropicLlmClientTest, MapsNineRequiredSlotsToTheRightEvidenceAndRejectsMissingOrWrongSources) {
+    auto http = std::make_shared<MockHttpClient>();
+    AnthropicLlmClient client(http);
+    domain::LlmConfig cfg{"https://example.invalid", "test-key", "test-model"};
+    std::vector<ports::TopicEvidenceBundle> bundles;
+    const std::string quote = "移动后目标指针接管原对象的所有权";
+    std::string cards;
+    for (int i = 1; i <= 3; ++i) {
+        const auto group = "g" + std::to_string(i);
+        bundles.push_back({{group, "topic", {}}, {{"https://example.org/" + group, "title", quote}}});
+        for (int s = 1; s <= 3; ++s) {
+            if (!cards.empty()) cards += ",";
+            cards += "\"" + group + "s" + std::to_string(s) +
+                     R"(":{"title":"Title","body":"Body","topicKey":"Key","evidence":")" +
+                     quote + "\",\"source\":\"" + group + "d1\"}";
+        }
+    }
+    bundles[0].documents.push_back({"https://example.org/alternate", "title",
+                                    "示例中，移动后 `目标指针` 接管\n原对象的**所有权**。"});
+    bundles[0].documents[0].content += "。旧指针可以在赋予新值后继续使用。";
+    cards.replace(cards.find("g1d1"), 4, "g1d2");
+    auto response = [](const std::string& slots) {
+        pal::HttpResponse r;
+        r.statusCode = 200;
+        r.body = R"({"content":[{"type":"tool_use","name":"emit_curated_card_groups","input":{)" +
+                 slots + "}}]}";
+        return r;
+    };
+    auto wrong = cards;
+    wrong.replace(wrong.find("g1d2"), 4, "g2d1");
+    auto withQuote = [&](const std::string& replacement) {
+        auto changed = cards;
+        changed.replace(changed.find(quote), quote.size(), replacement);
+        return response(changed);
+    };
+    EXPECT_CALL(*http, execute(_, _))
+        .WillOnce(Invoke([&](const pal::HttpRequest& req, const CancelToken&) -> Result<pal::HttpResponse> {
+            EXPECT_NE(req.body.find("\"g3s3\""), std::string::npos);
+            EXPECT_NE(req.body.find("\"g1d2\""), std::string::npos);
+            EXPECT_NE(req.body.find("\"evidence\""), std::string::npos);
+            return response(cards);
+        }))
+        .WillOnce(Return(response(cards.substr(0, cards.rfind(",\"g3s3\"")))))
+        .WillOnce(Return(response(wrong)))
+        .WillOnce(Return(withQuote("移动后原有对象立刻销毁且所有引用都失效")))
+        .WillOnce(Return(withQuote("旧指针可以在赋予新值后继续使用")))
+        .WillOnce(Return(withQuote("所有权")));
+    auto result = client.synthesizeGroups(cfg, "prompt", bundles, {}, {});
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->size(), 3U);
+    for (const auto& group : *result) {
+        ASSERT_EQ(group.cards.size(), 3U);
+        EXPECT_EQ(group.cards[2].stepIndex, 3);
+        EXPECT_EQ(group.cards[2].groupId, group.groupId);
+    }
+    EXPECT_EQ(result->front().cards.front().sourceUrl, "https://example.org/alternate");
+    EXPECT_EQ(result->back().cards.back().sourceUrl, "https://example.org/g3");
+    for (int i = 0; i < 5; ++i) {
+        auto rejected = client.synthesizeGroups(cfg, "prompt", bundles, {}, {});
+        ASSERT_FALSE(rejected);
+        EXPECT_EQ(rejected.error().code, ErrorCode::ContentValidationFailed);
+    }
+}
+
+TEST(CompositeWebSearchEngineTest, FindsActualSymbolsWhenSearchReturnsOnlyLandingPages) {
+    auto http = std::make_shared<MockHttpClient>();
+    CompositeWebSearchEngine engine(http);
+    pal::HttpResponse index;
+    index.statusCode = 200;
+    index.body = R"(<html><body>
+        <a href="/cpp/memory/unique_ptr"><tt>unique_ptr</tt></a>
+        <a href="/cpp/memory/shared_ptr"><tt>shared_ptr</tt></a>
+        <a href="/cpp/memory/unique_ptr/make_unique"><tt>make_unique&lt;&gt;()</tt></a>
+        <a href="//other.example.com/cpp/bad">unique_ptr</a>
+        <a href="/cpp/bad">unique_ptr_array</a>
+        </body></html>)";
+    EXPECT_CALL(*http, execute(_, _)).Times(3).WillRepeatedly(Invoke(
+        [&](const pal::HttpRequest& req, const CancelToken&) -> Result<pal::HttpResponse> {
+            EXPECT_EQ(req.url, "https://cppreference.cn/cpp/symbol_index");
+            return index;
+        }));
+    auto hits = engine.search("cppreference unique_ptr release", {}, 6, {});
+    ASSERT_TRUE(hits);
+    ASSERT_EQ(hits->size(), 1U);
+    EXPECT_EQ(hits->front().url, "https://cppreference.cn/cpp/memory/unique_ptr");
+    auto qualified = engine.search("std::unique_ptr::release", {}, 6, {});
+    ASSERT_TRUE(qualified);
+    ASSERT_EQ(qualified->size(), 1U);
+    EXPECT_EQ(qualified->front().url, hits->front().url);
+    auto factory = engine.search("cppreference make_unique shared_ptr", {}, 6, {});
+    ASSERT_TRUE(factory);
+    ASSERT_EQ(factory->size(), 1U);
+    EXPECT_EQ(factory->front().url, "https://cppreference.cn/cpp/memory/unique_ptr/make_unique");
+    EXPECT_TRUE(CompositeWebSearchEngine::isBlacklistedUrl("https://zh.cppreference.com/%E9%A6%96%E9%A1%B5"));
+    EXPECT_TRUE(CompositeWebSearchEngine::isBlacklistedUrl("https://cppreference.cn/cpp/language"));
+}
+
+TEST(CompositeWebSearchEngineTest, AvoidsDictionariesAndSignInPagesForAmbiguousSystemCalls) {
+    EXPECT_TRUE(CompositeWebSearchEngine::isBlacklistedUrl("https://corp.dict.cn/close"));
+    EXPECT_TRUE(CompositeWebSearchEngine::isBlacklistedUrl("https://www.deepl.com/en/write"));
+    EXPECT_TRUE(CompositeWebSearchEngine::isBlacklistedUrl("https://iwrite.unipus.cn/system/login"));
+    auto http = std::make_shared<MockHttpClient>();
+    CompositeWebSearchEngine engine(http);
+    pal::HttpResponse bing;
+    bing.statusCode = 200;
+    bing.body = R"(<html><body>
+        <li class="b_algo"><h2><a href="https://example.com/tools">Linux lsof</a></h2></li>
+        <li class="b_algo"><h2><a href="https://example.com/close">close 释义</a></h2></li>
+        </body></html>)";
+    EXPECT_CALL(*http, execute(_, _))
+        .WillOnce(Return(pal::HttpResponse{}))
+        .WillOnce(Invoke([&](const pal::HttpRequest& req, const CancelToken&) -> Result<pal::HttpResponse> {
+            EXPECT_EQ(req.url, "https://cn.bing.com/search?q=lsof");
+            return bing;
+        }));
+    auto hits = engine.search("close 返回值 EBADF fd 泄漏 lsof 排查", {}, 6, {});
+    ASSERT_TRUE(hits);
+    ASSERT_EQ(hits->size(), 1U);
+    EXPECT_EQ(hits->front().title, "Linux lsof");
+}
+
+TEST(CompositeWebSearchEngineTest, BingFiltersUnrelatedResultsAndLooksUpTheSpecificTerm) {
+    auto http = std::make_shared<MockHttpClient>();
+    CompositeWebSearchEngine engine(http);
+    pal::HttpResponse bing;
+    bing.statusCode = 200;
+    bing.body = R"(<html><body>
+        <li class="b_algo"><h2><a href="https://example.com/linux">Linux downloads</a></h2></li>
+        <li class="b_algo"><h2><a href="https://example.com/articles/1">TCP CLOSE_WAIT 详解</a></h2></li>
+        </body></html>)";
+    EXPECT_CALL(*http, execute(_, _))
+        .WillOnce(Return(Result<pal::HttpResponse>(
+            fail(ErrorCode::NetworkUnreachable, "test", "TLS handshake failed"))))
+        .WillOnce(Invoke([&](const pal::HttpRequest& req, const CancelToken&) -> Result<pal::HttpResponse> {
+            EXPECT_EQ(req.url, "https://cn.bing.com/search?q=close_wait");
+            return bing;
+        }));
+    auto hits = engine.search("linux tcp close_wait", {}, 6, {});
+    ASSERT_TRUE(hits);
+    ASSERT_EQ(hits->size(), 1U);
+    EXPECT_EQ(hits->front().url, "https://example.com/articles/1");
+}
+
 TEST(CompositeWebSearchEngineTest, FallsBackFromSearxngDecodesDdgAndWeightsAuthority) {
     auto http = std::make_shared<MockHttpClient>();
     CompositeWebSearchEngine engine(http, nullptr);
@@ -212,6 +377,18 @@ TEST(LexborContentExtractorTest, StripsNoiseAndPreservesInlineCodeMarkers) {
     EXPECT_EQ(docRes->content.find("Top navigation"), std::string::npos);
     EXPECT_EQ(docRes->content.find("analytics noise"), std::string::npos);
     EXPECT_EQ(docRes->content.find("Sidebar ads"), std::string::npos);
+}
+
+TEST(LexborContentExtractorTest, CppreferenceNavigationDoesNotConsumeTheDocumentBudget) {
+    const std::string html = R"(<html><body><div id="mw-content-text">
+        <div class="t-navbar">)" + std::string(300, 'x') + R"(</div>
+        <p>std::unique_ptr represents exclusive ownership and destroys its object
+           when the owning smart pointer goes out of scope.</p></div></body></html>)";
+    auto doc = LexborContentExtractor::extractFromHtml(
+        "https://cppreference.cn/cpp/memory/unique_ptr", html, 100);
+    ASSERT_TRUE(doc);
+    EXPECT_NE(doc->content.find("exclusive ownership"), std::string::npos);
+    EXPECT_EQ(doc->content.find("xxxxx"), std::string::npos);
 }
 
 } // namespace dailycard::gateway::testing

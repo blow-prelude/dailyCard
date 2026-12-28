@@ -15,3 +15,6 @@ target_link_libraries(dc_persistence_tests
 )
 
 add_test(NAME dc_persistence_tests COMMAND dc_persistence_tests)
+if(WIN32)
+    set_tests_properties(dc_persistence_tests PROPERTIES ENVIRONMENT "${DAILYCARD_TEST_ENV}")
+endif()

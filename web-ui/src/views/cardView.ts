@@ -79,7 +79,7 @@ export function mountCardWidget(
 
   // 2. Main Content Body
   const contentArea = document.createElement('div');
-  contentArea.className = 'min-h-[154px] flex flex-col justify-center';
+  contentArea.className = 'dc-card-content min-h-[154px] flex flex-col justify-center';
 
   const articleBox = document.createElement('div');
   const titleEl = document.createElement('h2');
@@ -302,6 +302,7 @@ export function mountCardWidget(
 
     if (renderedCardId !== card.id) {
       renderedCardId = card.id;
+      contentArea.scrollTop = 0;
       titleEl.textContent = card.title;
       renderSafeCardBody(bodyEl, card.body);
       triggerCardSwapAnim();

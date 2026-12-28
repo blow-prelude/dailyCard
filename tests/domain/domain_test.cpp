@@ -494,7 +494,9 @@ TEST(CuratorPipelineTest, UsesFallbackTopicAndAbortsWhenFewerThanThreeTopicsHave
             c.topicKey += ".online";
         }
     }
-    EXPECT_CALL(*llm, synthesizeGroups(_, _, _, _, _)).WillOnce(Return(synthesized));
+    EXPECT_CALL(*llm, synthesizeGroups(_, _, _, _, _))
+        .WillOnce(Return(fail(ErrorCode::ContentValidationFailed, "Mock", "missing g3s3")))
+        .WillOnce(Return(synthesized));
 
     auto okRes = pipeline.runBatch(cfg, CancelToken{});
     ASSERT_TRUE(okRes.has_value());

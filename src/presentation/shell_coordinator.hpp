@@ -21,7 +21,7 @@ struct ShellGeometry {
     static constexpr int kPillWidth = 168;
     static constexpr int kPillHeight = 52;
     static constexpr int kCardWidth = 456;
-    static constexpr int kCardHeight = 336;
+    static constexpr int kCardHeight = 384;
     static constexpr int kSettingsWidth = 760;
     static constexpr int kSettingsHeight = 540;
 
@@ -63,6 +63,7 @@ public:
 
     void activatePrimaryView() override;
     VoidResult openSettingsSurface(domain::SettingsTab tab) override;
+    bool beginPillDrag(int x, int y) override;
     void movePillBy(int dx, int dy) override;
     void shutdown() override;
 

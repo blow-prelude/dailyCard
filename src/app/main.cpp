@@ -5,24 +5,40 @@
 #include "gateway/composite_web_search_engine.hpp"
 #include "gateway/lexbor_content_extractor.hpp"
 #include "infra/cpr_http_client.hpp"
-#include "infra/local_secret_obfuscator.hpp"
 #include "infra/spdlog_logger.hpp"
 #include "infra/system_clock.hpp"
 #include "infra/thread_pool_scheduler.hpp"
 #include "persistence/asset_stores.hpp"
 #include "persistence/database_manager.hpp"
 #include "persistence/sqlite_repositories.hpp"
+#if defined(_WIN32)
+#include "platform/win32/desktop.hpp"
+#include "platform/win32/web_client.hpp"
+#else
+#include "infra/local_secret_obfuscator.hpp"
 #include "platform/linux_x11/ayatana_system_tray.hpp"
 #include "platform/linux_x11/flock_single_instance.hpp"
 #include "platform/linux_x11/gdk_screen_metrics.hpp"
 #include "platform/linux_x11/gtk_application_loop.hpp"
 #include "platform/linux_x11/gtk_x11_window_surface.hpp"
 #include "platform/linux_x11/xdg_platform_paths.hpp"
+#endif
 #include "presentation/shell_coordinator.hpp"
 
 #include <cstring>
 #include <iostream>
 #include <memory>
+
+namespace {
+int startupFailure(const dailycard::Error& error) {
+#if defined(_WIN32)
+    dailycard::platform::win32::reportStartupError(error.message);
+#else
+    std::cerr << "[DailyCard] " << error.message << '\n';
+#endif
+    return 1;
+}
+} // namespace
 
 int main(int argc, char** argv) {
     using namespace dailycard;
@@ -34,26 +50,25 @@ int main(int argc, char** argv) {
         }
     }
 
+#if defined(_WIN32)
+    auto paths = std::make_shared<platform::win32::WorkspacePaths>();
+    auto appLoop = std::make_shared<platform::win32::ApplicationLoop>();
+    pal::ISingleInstanceGuard& instanceGuard = *appLoop;
+    auto secretObfuscator = std::make_shared<platform::win32::WindowsSecrets>();
+#else
     auto paths = std::make_shared<platform::linux_x11::XdgPlatformPaths>();
-    if (auto dirRes = paths->ensureDirectoriesExist(); !dirRes) {
-        std::cerr << "[DailyCard] Failed creating XDG directories: "
-                  << dirRes.error().message << "\n";
-        return 1;
-    }
-
     auto appLoop = std::make_shared<platform::linux_x11::GtkApplicationLoop>();
-    if (auto gtkRes = appLoop->initialize(argc, argv); !gtkRes) {
-        std::cerr << "[DailyCard] " << gtkRes.error().message << "\n";
-        return 1;
-    }
-
     platform::linux_x11::FlockSingleInstanceGuard instanceGuard("dailycard");
+    auto secretObfuscator = std::make_shared<infra::LocalSecretObfuscator>();
+#endif
+    if (auto result = paths->ensureDirectoriesExist(); !result) return startupFailure(result.error());
+#if defined(_WIN32)
+    if (auto result = paths->configureProcess(); !result) return startupFailure(result.error());
+#endif
+    if (auto result = appLoop->initialize(argc, argv); !result) return startupFailure(result.error());
+
     auto acquireRes = instanceGuard.tryAcquirePrimaryInstance();
-    if (!acquireRes) {
-        std::cerr << "[DailyCard] Single-instance check failed: "
-                  << acquireRes.error().message << "\n";
-        return 1;
-    }
+    if (!acquireRes) return startupFailure(acquireRes.error());
     if (!*acquireRes) {
         // Another instance is already active and has been sent the ACTIVATE signal.
         return 0;
@@ -66,22 +81,26 @@ int main(int argc, char** argv) {
     // L6 Common Infrastructure
     auto logger = std::make_shared<infra::SpdlogLogger>(*paths, true);
     auto clock = std::make_shared<infra::SystemClock>();
-    auto httpClient = std::make_shared<infra::CprHttpClient>();
+    auto modelHttp = std::make_shared<infra::CprHttpClient>();
+#if defined(_WIN32)
+    auto webHttp = std::make_shared<platform::win32::WebClient>();
+#else
+    auto webHttp = modelHttp;
+#endif
     auto scheduler = std::make_shared<infra::ThreadPoolScheduler>(2);
-    auto secretObfuscator = std::make_shared<infra::LocalSecretObfuscator>();
 
     logger->log(pal::LogLevel::Info,
                 "Main",
                 "Starting DailyCard desktop host (log=" +
-                    (paths->cacheDir() / "logs" / "dailycard.log").string() +
-                    ", db=" + (paths->dataDir() / "dailycard.db").string() + ")");
+                    (paths->cacheDir() / "logs" / "dailycard.log").u8string() +
+                    ", db=" + (paths->dataDir() / "dailycard.db").u8string() + ")");
 
     // L4 Persistence
     auto dbManager = std::make_shared<persistence::DatabaseManager>(*paths);
     if (auto dbRes = dbManager->initialize(clock->utcNowIso8601()); !dbRes) {
         logger->log(pal::LogLevel::Error, "Main", dbRes.error().message);
         scheduler->shutdown();
-        return 1;
+        return startupFailure(dbRes.error());
     }
 
     auto cardRepo = std::make_shared<persistence::SqliteCardRepository>(dbManager, clock);
@@ -95,10 +114,10 @@ int main(int argc, char** argv) {
 
     // L5 External Knowledge & Model Gateways
     auto searchEngine =
-        std::make_shared<gateway::CompositeWebSearchEngine>(httpClient, logger);
+        std::make_shared<gateway::CompositeWebSearchEngine>(webHttp, logger);
     auto contentExtractor =
-        std::make_shared<gateway::LexborContentExtractor>(httpClient, logger);
-    auto llmClient = std::make_shared<gateway::AnthropicLlmClient>(httpClient, logger);
+        std::make_shared<gateway::LexborContentExtractor>(webHttp, logger);
+    auto llmClient = std::make_shared<gateway::AnthropicLlmClient>(modelHttp, logger);
 
     // L3 Core Business Domain
     auto curatorPipeline = std::make_shared<domain::CuratorPipeline>(
@@ -116,7 +135,7 @@ int main(int argc, char** argv) {
     if (auto initRes = dailyCardService->initialize(); !initRes) {
         logger->log(pal::LogLevel::Error, "Main", initRes.error().message);
         scheduler->shutdown();
-        return 1;
+        return startupFailure(initRes.error());
     }
 
     auto settingsService =
@@ -126,13 +145,19 @@ int main(int argc, char** argv) {
     auto historyService =
         std::make_shared<domain::HistoryService>(cardRepo, dailyCardService);
 
-    // L7 Linux Native Desktop Adapters & L2 Presentation Coordinator
+    // L7 Native Desktop Adapters & L2 Presentation Coordinator
+#if defined(_WIN32)
+    auto windowManager = std::make_shared<platform::win32::WindowManager>(
+        paths->webUiDistDir(), paths->webViewProfileDir(), appLoop, logger);
+    auto systemTray = std::make_shared<platform::win32::SystemTray>();
+    auto screenMetrics = std::make_shared<platform::win32::ScreenMetrics>();
+#else
     auto windowManager = std::make_shared<platform::linux_x11::GtkX11WindowManager>(
         paths->webUiDistDir(), appLoop, logger);
     auto systemTray = std::make_shared<platform::linux_x11::AyatanaSystemTray>(
         paths->resourceDir() / "icons");
     auto screenMetrics = std::make_shared<platform::linux_x11::GdkScreenMetrics>();
-
+#endif
     auto shellCoordinator = std::make_shared<presentation::ShellCoordinator>(
         dailyCardService,
         settingsService,
@@ -151,7 +176,7 @@ int main(int argc, char** argv) {
     if (auto startRes = shellCoordinator->start(); !startRes) {
         logger->log(pal::LogLevel::Error, "Main", startRes.error().message);
         scheduler->shutdown();
-        return 1;
+        return startupFailure(startRes.error());
     }
 
     std::weak_ptr<presentation::ShellCoordinator> weakCoord = shellCoordinator;

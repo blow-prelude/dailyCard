@@ -57,6 +57,10 @@ public:
     virtual void moveBy(int dx, int dy) = 0;
     virtual Rect getBounds() const = 0;
 
+    // The grab point is in logical client coordinates. When captured, the surface
+    // reports movement until release. Otherwise the web view continues the drag.
+    virtual bool beginMouseDrag(int, int, std::function<void(int, int)>) { return false; }
+
     virtual void setFocusLostCallback(std::function<void()> onFocusLost) = 0;
     virtual void setCloseRequestedCallback(std::function<bool()> onCloseRequested) = 0;
 

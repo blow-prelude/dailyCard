@@ -2,7 +2,7 @@
 
 ## 一、核心架构原则与七层职责全景
 
-本项目采用 **「现代 C++17 核心层 + 轻量 WebView 渲染层」** 混合架构，严格遵循**单一职责分层（一层只负责一类功能）**与**依赖倒置原则（DIP，模块间仅依赖纯虚接口而非具体实现）**。针对跨平台诉求，将下层细分为 **L6 跨平台基础设施与桌面抽象层（PAL）** 与 **L7 操作系统原生适配层**，当前仅需实现本机（Ubuntu 22.04 GNOME X11）驱动，后续迁移至 Windows 时 L1～L6 代码实现 **零修改复用**。
+本项目采用 **「现代 C++17 核心层 + 轻量 WebView 渲染层」** 混合架构，严格遵循**单一职责分层（一层只负责一类功能）**与**依赖倒置原则（DIP，模块间仅依赖纯虚接口而非具体实现）**。针对跨平台诉求，将下层细分为 **L6 跨平台基础设施与桌面抽象层（PAL）** 与 **L7 操作系统原生适配层**，Linux X11 和 Windows 11 x64 各自提供原生适配器，共用领域服务、持久化、网关和前端。
 
 ```mermaid
 flowchart TD
@@ -20,8 +20,8 @@ flowchart TD
     end
 
     subgraph OS["L7 操作系统原生适配层 (按平台条件编译切换)"]
-        L7_Linux["platform/linux_x11 (当前本机: GTK3 + X11 + WebKit2GTK + AyatanaTray)"]
-        L7_Win["platform/win32 (后续移植: Win32 HWND + Edge WebView2 + NotifyIcon)"]
+        L7_Linux["platform/linux_x11 (Linux: GTK3 + X11 + WebKit2GTK + AyatanaTray)"]
+        L7_Win["platform/win32 (Windows 11: Win32 HWND + Edge WebView2 + NotifyIcon)"]
     end
 
     Boot["Composition Root (app/main.cpp 唯一依赖注入装配点)"]
@@ -57,25 +57,41 @@ flowchart TD
 
 ## 二、下层与跨平台适配深度设计（Linux 本机 → Windows 平滑移植）
 
-结合本机实测环境（**Ubuntu 22.04.5 LTS · GNOME X11 会话 · WebKit2GTK 4.1 · Ayatana AppIndicator3**）与未来迁移 Windows 的需求，下层拆出细粒度系统适配契约与多表面窗口模型：
+结合本机实测环境（**Ubuntu 22.04.5 LTS · GNOME X11 会话 · WebKit2GTK 4.1 · Ayatana AppIndicator3**）与 Windows 11 桌面环境，下层拆出细粒度系统适配契约与多表面窗口模型：
 
 ### 1. 多表面窗口模型（规避 X11/Windows 透明窗通病）
 若将右上角小胶囊与展开的大卡片放入同一个常驻大尺寸透明窗口，在 X11 与 Windows 上会导致**透明空白区拦截桌面底层鼠标点击**，且动态 `Move + Resize` 右对齐窗口在 GNOME Mutter 合成器下易产生单帧闪烁。因此 L2 `ShellCoordinator` 通过 L6 `IWindowSurface` 管理三个逻辑表面：
-1. **`PillSurface`（常驻悬浮胶囊窗，`~152×42 px`）**：无边框、RGBA 透明背景、置顶（Always-on-top）、跳过任务栏与 `Alt+Tab`，支持拖拽并持久化屏幕相对位置。
-2. **`CardSurface`（预热隐藏卡片弹窗，`~440×310 px`）**：启动时隐藏预热（与胶囊共享同一 WebEngine 上下文节省内存），点击胶囊时根据 `IScreenMetrics` 可用工作区边界计算弹窗坐标，实现 **0ms 无闪烁瞬间显隐**；失去焦点或打卡完成自动隐藏。
-3. **`SettingsSurface`（按需懒加载标准窗口，`~700×500 px`）**：仅在用户打开“设置 / 学习足迹”时动态创建，关闭时立即销毁 WebView 释放内存，日常驻留零额外开销。
+1. **`PillSurface`（常驻悬浮胶囊窗，`168×52 px`）**：无边框、RGBA 透明背景、置顶（Always-on-top）、跳过任务栏与 `Alt+Tab`，支持拖拽并持久化屏幕相对位置。
+2. **`CardSurface`（预热隐藏卡片弹窗，`456×384 px`）**：启动时隐藏预热（与胶囊共享同一 WebEngine 上下文节省内存），点击胶囊时根据 `IScreenMetrics` 可用工作区边界计算弹窗坐标。失去焦点或打卡完成后自动隐藏，超长正文可在卡片内滚动。
+3. **`SettingsSurface`（按需懒加载标准窗口，`760×540 px`）**：仅在用户打开“设置 / 学习足迹”时动态创建，关闭时立即销毁 WebView 释放内存，日常驻留零额外开销。
 
-### 2. Linux（当前）与 Windows（后续）L7 平行适配映射表
+### 2. Linux 与 Windows 的 L7 平行适配映射表
 
-| L6 PAL 纯虚接口 | 本机首期实现（`src/platform/linux_x11/`） | 未来 Windows 移植实现（`src/platform/win32/`） |
+| L6 PAL 纯虚接口 | 本机首期实现（`src/platform/linux_x11/`） | Windows 11 实现（`src/platform/win32/`） |
 | :--- | :--- | :--- |
 | **`IWindowSurface`** | `GtkWindow` + X11 EWMH Hints（`gtk_window_set_decorated(false)`、`keep_above`、`skip_taskbar_hint`、GDK RGBA Visual 透明通道） | Win32 `HWND`（`WS_POPUP`、`WS_EX_TOPMOST \| WS_EX_TOOLWINDOW`，DWM 透明合成） |
-| **`IWebViewHost`** | `webview/webview`（Linux `webkit2gtk-4.1` 后端 + `webkit_web_view_set_background_color` 全透明底色 + 自定义静态资源加载） | `webview/webview`（Windows 系统内置 `Edge WebView2` 后端 + `ICoreWebView2Controller2::put_DefaultBackgroundColor({0,0,0,0})`） |
+| **`IWebViewHost`** | WebKit2GTK 4.1 与 `dailycard://` 本地资源 | Edge WebView2 映射 `web-ui/dist`，通过 WebMessage 传递原生请求与事件 |
 | **`ISystemTray`** | `libayatana-appindicator3`（本机已安装开发库及 GNOME 扩展，原生支持托盘图标切换与菜单回调） | Win32 `Shell_NotifyIconW` + 原生弹出菜单 `TrackPopupMenu` |
-| **`IScreenMetrics`** | GDK `GdkMonitor`（获取主屏/当前屏排除顶部顶栏后的 Workarea 矩形及 DPI 缩放比） | Win32 `MonitorFromPoint` + `GetMonitorInfoW(rcWork)` + `GetDpiForWindow` |
-| **`IPlatformPaths`** | XDG 规范（配置 `~/.config/dailyCard`，数据库 `~/.local/share/dailyCard`，日志 `~/.cache/dailyCard`） | KnownFolders API（`%APPDATA%\DailyCard`、`%LOCALAPPDATA%\DailyCard`） |
-| **`ISingleInstance`** | POSIX 文件锁（`flock` 锁定 `$XDG_RUNTIME_DIR/dailycard.lock`） | Win32 命名互斥量（`CreateMutexW("Local\\DailyCardInstance")`） |
+| **`IScreenMetrics`** | GDK `GdkMonitor`（获取主屏/当前屏排除顶部顶栏后的 Workarea 矩形及 DPI 缩放比） | Win32 `MonitorFromPoint` + `GetMonitorInfoW(rcWork)` + `GetDpiForSystem` |
+| **`IPlatformPaths`** | XDG 规范（配置 `~/.config/dailyCard`，数据库 `~/.local/share/dailyCard`，日志 `~/.cache/dailyCard`） | 工作区内的 `.dailycard/{config,data,cache}`，拒绝 C 盘与目录联接 |
+| **`ISingleInstanceGuard`** | POSIX 文件锁（`flock` 锁定 `$XDG_RUNTIME_DIR/dailycard.lock`） | Win32 命名互斥量（`CreateMutexW("Local\\DailyCard.Desktop")`） |
 | **`ISecretObfuscator`** | 本机轻量密钥混淆存储（可选对接 `libsecret` Keyring） | Windows `DPAPI`（`CryptProtectData` 用户态原生加密 API Key） |
+
+### 3. 在 Windows 11 上运行
+
+在 C 盘以外的仓库根目录执行 `build-windows.cmd`。脚本通过 vswhere 查找 MSVC x64，需要 Windows SDK、CMake、Ninja、Node.js 和 npm。首次构建需要联网下载依赖。程序使用本机 WebView2 运行时。移动仓库后需要重新构建，因为资源和数据路径绑定到构建时的工作区。
+
+运行 `build\src\app\DailyCard.exe` 后，左键点击悬浮窗即可阅读种子卡，右键进入设置。填写支持 Anthropic Messages 协议的 HTTPS 地址、API Key 和模型名称，测试连接并保存。SearXNG 地址可选。可在“足迹与缓冲槽”中手动触发补充。
+
+Windows 版通过 WinHTTP 抓取公开网页，沿用系统代理和证书策略，不附带模型密钥、Windows 登录凭据或 Cookie。检索优先使用已配置的 SearXNG。标准库符号可以通过 cppreference.cn 的符号索引定位，通用搜索依次尝试 DuckDuckGo 和必应。正文提取会排除参考手册的导航目录。
+
+模型请求使用 CPR 和 libcurl，禁止重定向。连接超时为 20 秒。发生连接错误或超时时，只有确认请求尚未发出才会自动重试一次。可在 `.dailycard/cache/logs/dailycard.log` 中按检索规划、网页提取、卡片合成、校验入库四个阶段排查问题。某个搜索渠道报错后，仍可从其他渠道获得有效文档。
+
+按住悬浮窗文字或圆点，移动至少 4 个逻辑像素后即可拖动。Windows 使用原生鼠标捕获，以按下时的抓取点定位窗口。其他平台和未能捕获鼠标的手势使用累计位移取整，避免显示缩放导致小数位移丢失。可在 Node.js 24 下运行 `npm --prefix web-ui test` 验证手势处理。
+
+点击悬浮窗的减号收纳到托盘，单击托盘图标或再次启动可展开卡片。右键托盘图标可以切换“开机自启动（登录时）”或彻底退出。自启动默认关闭，开启后仅在当前用户的 Windows Run 启动项中登记带引号的程序路径。移动目录前先取消勾选。
+
+数据库与打卡记录保存在 `.dailycard/data/dailycard.db`，自定义提示词保存在 `.dailycard/config/prompt_templates.json`，日志、临时文件与 WebView2 配置保存在 `.dailycard/cache/`。整个目录由 Git 忽略。DPAPI 密文绑定当前 Windows 用户，不能直接复用 Linux 的密钥密文。
 
 ---
 
@@ -278,7 +294,7 @@ public:
 | 模块领域 | 选用开源方案 / 标准库 | GitHub Stars | 封装接口归属 | 选型理由与工程优势 |
 | :--- | :--- | :--- | :--- | :--- |
 | **前端视图构建** | **TypeScript + Tailwind CSS + Vite** | Vite ★ 70k+ / Tailwind ★ 85k+ | L1 视图层 | 无重型框架开销，编译为极轻量静态资源（`< 50KB`），精准还原暖纸哑光慵懒风与平滑过渡动效 |
-| **跨平台 WebView** | **[webview/webview](https://github.com/webview/webview)** | **★ ~14.3k** | L7 实现 `IWebViewHost` | C/C++ 最主流单头文件 WebView 封装：Linux 复用系统 `WebKit2GTK`，Windows 复用系统内置 `Edge WebView2`，体积极小 |
+| **跨平台 WebView** | WebKit2GTK 与 WebView2 | 系统运行时 | L7 实现 `IWebViewHost` | 各平台使用原生内核，前端共用同一套 IPC 消息。 |
 | **系统托盘** | Linux: **`libayatana-appindicator3`**<br/>Win32: **`Shell_NotifyIconW`** | Ubuntu 官方桌面标准 | L7 实现 `ISystemTray` | 本机已安装 `libayatana-appindicator3-dev` 与 GNOME AppIndicator 扩展，完美适配 Ubuntu 顶栏托盘 |
 | **HTTP / TLS 网络** | **[libcpr/cpr](https://github.com/libcpr/cpr)** (基于 `libcurl`) | **cpr ★ ~7.5k / curl ★ ~37k** | L6 实现 `IHttpClient` | 现代 C++ 接口；完美支持真实网页抓取必需的自动重定向、HTTP/2、gzip/brotli 解压、TLS 校验与代理支持 |
 | **HTML5 解析清洗** | **[lexbor/lexbor](https://github.com/lexbor/lexbor)** | **★ ~1.7k+** (PHP 8.4+ 官方内核) | L5 实现 `IContentExtractor` | 纯 C99 零依赖、极速且符合 WHATWG HTML5 标准，原生内置 **CSS Selector**，精准剥离导航/脚本并提取技术正文与代码 |
@@ -289,12 +305,12 @@ public:
 | **测试与 Mock** | **[google/googletest](https://github.com/google/googletest)** | **★ ~35.0k** | `tests/` 独立测试集 | 借助 `GMock` 直接 Mock 纯虚接口，在无网、无图形界面的环境中秒级验证全部业务状态机 |
 
 ### 2. 依赖分层托管规范（已定稿）
-为兼顾本机编译效率与后续 Windows（MSVC / vcpkg）移植的一致性，第三方依赖采用**双层托管机制**：
+Linux 和 Windows 共享组件版本，各平台分别对接宿主环境。
 1. **系统底层运行库复用宿主环境**：
    - Linux 下通过 CMake `find_package` / `PkgConfig` 直接链接系统开发包：`gtk+-3.0`、`webkit2gtk-4.1`、`ayatana-appindicator3-0.1`、`CURL`、`SQLite3`、`Threads`、`X11`。
-   - 后续 Windows 下直接对接系统原生 `Win32 SDK`、`WebView2Loader` 及 `vcpkg` 标准基础包（`curl`、`sqlite3`）。
+   - Windows 11 使用 Windows SDK 与 WebView2 运行时。构建时下载 WebView2 SDK 1.0.3537.50 并静态链接加载器，CPR 使用 curl 8.19.0 和 Schannel，SQLiteCpp 使用随附 SQLite。
 2. **上层纯 C/C++ 轻量组件由 CMake 统一托管固定版本（Git Tag / Commit Hash 锁定）**：
-   - `webview/webview`、`libcpr/cpr`（设 `CPR_USE_SYSTEM_CURL=ON` 复用系统 curl 加速编译）、`lexbor`（仅构建静态库，关闭示例与测试）、`SQLiteCpp`、`nlohmann/json`、`tl::expected`、`spdlog`、`googletest` 均由 `cmake/Dependencies.cmake` 通过 `FetchContent`（配合本地缓存目录）统一管理固定版本，杜绝不同机器上头文件版本漂移。
+   - CMake 通过带 SHA-256 校验的版本归档获取 CPR、Lexbor、SQLiteCpp 和其他缺失的依赖。Linux 复用系统 curl 和 SQLite。
 
 ---
 
@@ -337,14 +353,17 @@ sequenceDiagram
     Svc-)Pipe: triggerReplenishAsync()
     Pipe->>Repo: listAllTopicFingerprints() (历史已学 + 槽内 8 张)
     Pipe->>Ext: 1. planSearchTopics(Prompt + 去重指纹)
-    Ext-->>Pipe: 返回 3 个 C++/Linux 深水区方向及检索词
-    Pipe->>Ext: 2. search(DDG/SearXNG + 权威域名加权) + fetchAndExtract(Lexbor)
-    Ext-->>Pipe: 返回权威技术站点高信噪比摘录
-    Pipe->>Ext: 3. synthesizeCardGroups() + 200字硬上限/去重校验
-    Ext-->>Pipe: 返回 3 组 × 3 张合格递进卡片 (+9 张)
+    Ext-->>Pipe: 返回 3 至 4 个检索方向及检索词，第四个作为备选
+    Pipe->>Ext: 2. search(多渠道检索与域名加权) + fetchAndExtract(Lexbor)
+    Ext-->>Pipe: 返回网页摘录，跨主题去重后必须有 3 组有效资料
+    Pipe->>Ext: 3. synthesizeGroups() 按资料分组生成九张卡
+    Ext-->>Pipe: 返回 3 组 × 3 张递进卡片及其对应的来源链接
+    Pipe->>Pipe: 校验组内顺序、来源、200 字上限和重复主题
     Pipe->>Repo: appendCardGroups(groups) (槽内恢复至 17 张)
     Pipe-)Shell: postToMainThread(BufferUpdatedEvent)
 ```
+
+模型网关用 `g1s1` 至 `g3s3` 九个必填字段约束合成结果。模型为每张卡选择本组资料编号并提供一段原文。网关去除空白和行内格式标记后，确认摘录为对应正文中连续的 12 至 100 个字符，再将编号还原为实际抓取的 URL。摘录只用于本轮核对，不写入数据库。原文匹配能验证出处，无法证明模型的推论正确。缺项、错组或内容校验失败时，管线只允许自动纠正一次。仍不合格时整批拒绝入库，保留已有卡片。
 
 ### 4. 每日 `13:30` 打卡周期判定与休眠唤醒保障
 - **逻辑周期标识（`CycleId`）**：由 `CheckInDomainService` 根据配置的刷新时刻（默认 `13:30`）计算当前归属的逻辑打卡周期 ID（例如 `2026-11-25 10:00` 归属周期 `2026-11-24_1330`；跨过 `2026-11-25 13:30` 后进入新周期 `2026-11-25_1330`）。
@@ -386,7 +405,7 @@ dailyCard/
 │   ├── infra/                         # [L6] 跨平台通用设施: CprHttpClient, Spdlog, Scheduler (dc_infra)
 │   ├── platform/                      # [L7] OS 原生适配层 (按系统条件编译其一)
 │   │   ├── linux_x11/                 # 当前实现: GTK3+X11 透明窗、WebKit2GTK、AyatanaTray
-│   │   └── win32/                     # 预留目录: Win32 HWND、WebView2、NotifyIcon (迁移时填充)
+│   │   └── win32/                     # Windows 11 原生窗口、WebView2、托盘与工作区路径
 │   └── app/
 │       └── main.cpp                   # [Composition Root] 唯一依赖注入组装与生命周期入口
 └── tests/                             # 基于 GTest + GMock 的分层单元测试

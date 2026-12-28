@@ -15,12 +15,12 @@ namespace {
 Result<std::string> readTextFile(const std::filesystem::path& p, const char* comp) {
     std::ifstream in(p, std::ios::in | std::ios::binary);
     if (!in.is_open()) {
-        return fail(ErrorCode::StorageIoError, comp, "Cannot open file: " + p.string());
+        return fail(ErrorCode::StorageIoError, comp, "Cannot open file: " + p.u8string());
     }
     std::ostringstream ss;
     ss << in.rdbuf();
     if (in.bad()) {
-        return fail(ErrorCode::StorageIoError, comp, "Failed while reading file: " + p.string());
+        return fail(ErrorCode::StorageIoError, comp, "Failed while reading file: " + p.u8string());
     }
     return ss.str();
 }
@@ -280,13 +280,14 @@ VoidResult FilePromptTemplateStore::savePersistedStateLocked(const PersistedStat
         {"customTemplates", std::move(customArr)},
     };
 
-    const auto tmpPath = std::filesystem::path(catalogFilePath_.string() + ".tmp");
+    auto tmpPath = catalogFilePath_;
+    tmpPath += ".tmp";
     {
         std::ofstream out(tmpPath, std::ios::out | std::ios::trunc | std::ios::binary);
         if (!out.is_open()) {
             return fail(ErrorCode::StorageIoError,
                         "FilePromptTemplateStore",
-                        "Cannot write prompt catalog file: " + tmpPath.string());
+                        "Cannot write prompt catalog file: " + tmpPath.u8string());
         }
         out << root.dump(2) << "\n";
         out.flush();

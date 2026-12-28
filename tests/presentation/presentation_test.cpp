@@ -40,6 +40,7 @@ struct SurfaceRecord {
     int focusCount{0};
     std::function<void()> onFocusLost;
     std::function<bool()> onCloseRequested;
+    std::function<void(int, int)> dragBy;
     FakeWebViewHost webView;
     bool destroyed{false};
 };
@@ -65,6 +66,12 @@ public:
         rec_->bounds.y += dy;
     }
     pal::Rect getBounds() const override { return rec_->bounds; }
+    bool beginMouseDrag(int x, int y, std::function<void(int, int)> dragBy) override {
+        EXPECT_EQ(x, 74);
+        EXPECT_EQ(y, 25);
+        rec_->dragBy = std::move(dragBy);
+        return true;
+    }
     void setFocusLostCallback(std::function<void()> cb) override {
         rec_->onFocusLost = std::move(cb);
     }
@@ -283,6 +290,53 @@ TEST(ShellGeometryTest, ClampsToWorkAreaAndFlipsCardUpwardNearBottomEdge) {
     EXPECT_EQ(cardFlipped.y, pillBottom.y - ShellGeometry::kCardHeight - 4);
 }
 
+TEST(ShellCoordinatorTest, NativePillDragMovesBothAxesClampsToDesktopAndRestoresTheLastPoint) {
+    auto daily = std::make_shared<MockDailyCardService>();
+    auto store = std::make_shared<FakePrefsStore>();
+    auto windows = std::make_shared<FakeWindowManager>();
+    auto screen = std::make_shared<FakeScreenMetrics>();
+    auto scheduler = std::make_shared<FakeScheduler>();
+    EXPECT_CALL(*daily, getSnapshot()).WillOnce(Return(makeSampleDomainSnapshot(1, false)));
+    EXPECT_CALL(*daily, subscribeEvents(_)).Times(1);
+    auto shell = std::make_shared<ShellCoordinator>(
+        daily, std::make_shared<MockSettingsService>(), std::make_shared<MockPromptService>(),
+        std::make_shared<MockHistoryService>(), store, windows, std::make_shared<FakeSystemTray>(),
+        screen, std::make_shared<FakeMainDispatcher>(), scheduler);
+    ASSERT_TRUE(shell->start());
+    const auto pill = windows->created[0];
+    const auto origin = pill->bounds;
+    auto begin = [&](int x) {
+        std::string response;
+        const nlohmann::json request{{"id", "drag"}, {"method", "shell.beginPillDrag"},
+                                     {"params", {{"x", x}, {"y", 25}}}};
+        pill->webView.rpcHandler(request.dump(), [&](const std::string& r) { response = r; });
+        return nlohmann::json::parse(response);
+    };
+    EXPECT_EQ(begin(-1)["ok"], false);
+    EXPECT_FALSE(pill->dragBy);
+    const auto result = begin(74);
+    ASSERT_EQ(result["ok"], true);
+    ASSERT_EQ(result["data"]["captured"], true);
+    ASSERT_TRUE(pill->dragBy);
+    pill->dragBy(0, 380);
+    EXPECT_EQ(pill->bounds.x, origin.x);
+    EXPECT_EQ(pill->bounds.y, origin.y + 380);
+    pill->dragBy(-320, -85);
+    EXPECT_EQ(pill->bounds.x, origin.x - 320);
+    EXPECT_EQ(pill->bounds.y, origin.y + 295);
+    EXPECT_FALSE(windows->created[1]->visible);
+    ASSERT_TRUE(shell->setCardVisible(true));
+    pill->dragBy(110, 2000);
+    EXPECT_EQ(pill->bounds.bottom(), screen->workArea.bottom() - 4);
+    EXPECT_EQ(windows->created[1]->bounds.bottom(), pill->bounds.y - 4);
+    ASSERT_EQ(scheduler->timers.size(), 1U);
+    shell->shutdown(); // Even exiting within the debounce interval must retain the new position.
+    const auto restored = ShellGeometry::computePillBounds(
+        screen->workArea, store->prefs.pillOffsetRight, store->prefs.pillOffsetTop);
+    EXPECT_EQ(restored.x, pill->bounds.x);
+    EXPECT_EQ(restored.y, pill->bounds.y);
+}
+
 TEST(ShellCoordinatorTest,
      SerializesSnapshotOrderIgnoresStaleBackgroundEventAndWakesFromTrayOnRollover) {
     auto dailySvc = std::make_shared<MockDailyCardService>();
@@ -357,10 +411,24 @@ TEST(ShellCoordinatorTest,
     EXPECT_FALSE(cardRec->visible);
     EXPECT_EQ(tray->iconState, pal::TrayIconState::CheckedIn);
 
-    // 5. Minimize to tray, then fire cycle rollover (rev = 3, unchecked) -> must restore pill!
-    ASSERT_TRUE(coord->setMinimizedToTray(true).has_value());
+    // 5. Native close hides the card or minimizes the pill, without losing the tray callback.
+    ASSERT_TRUE(cardRec->onCloseRequested);
+    ASSERT_TRUE(pillRec->onCloseRequested);
+    coord->activatePrimaryView();
+    EXPECT_TRUE(cardRec->onCloseRequested());
+    EXPECT_FALSE(cardRec->visible);
+    EXPECT_TRUE(pillRec->visible);
+    EXPECT_TRUE(pillRec->onCloseRequested());
+    EXPECT_FALSE(pillRec->visible);
+    EXPECT_TRUE(prefsStore->prefs.minimizedToTray);
+    tray->onAction("open_today");
+    EXPECT_TRUE(pillRec->visible);
+    EXPECT_TRUE(cardRec->visible);
+    tray->onAction("toggle_pill");
+    EXPECT_FALSE(cardRec->visible);
     EXPECT_FALSE(pillRec->visible);
 
+    // 6. The next cycle restores the pill even when minimized.
     auto rolloverSnap = makeSampleDomainSnapshot(3, false);
     rolloverSnap.cycleId = "2026-11-28";
     coord->onDailyCycleRollover(rolloverSnap);

@@ -64,6 +64,20 @@ body.surface-transparent {
   user-select: none;
 }
 
+body.surface-transparent #app {
+  height: 100vh;
+}
+
+body.surface-transparent .dc-card-shadow {
+  max-height: calc(100vh - 1.75rem);
+}
+
+body.surface-transparent .dc-card-content {
+  min-height: 0;
+  overflow-y: auto;
+  justify-content: safe center;
+}
+
 .dc-ease {
   transition: all 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }

@@ -85,8 +85,8 @@ Result<pal::HttpResponse> CprHttpClient::execute(const pal::HttpRequest& request
 
         cpr::Header headers;
         headers.emplace("User-Agent",
-                        "Mozilla/5.0 (X11; Linux x86_64) DailyCard/1.0 (+https://dailycard.local)");
-        headers.emplace("Accept-Encoding", "gzip, deflate");
+                        "Mozilla/5.0 DailyCard/1.0 (+https://dailycard.local)");
+        // CPR lets libcurl advertise only the encodings supported by this build.
         for (const auto& [k, v] : request.headers) {
             headers[k] = v;
         }
@@ -115,6 +115,29 @@ Result<pal::HttpResponse> CprHttpClient::execute(const pal::HttpRequest& request
         }
 
         if (raw.error.code != cpr::ErrorCode::OK) {
+            // A response timeout can mean the server already accepted a paid request.
+            // Only classify failures before any HTTP bytes were sent as safe to retry.
+            const auto code = raw.error.code;
+            long sent = -1;
+            const bool transient = code == cpr::ErrorCode::OPERATION_TIMEDOUT ||
+                                   code == cpr::ErrorCode::CONNECTION_FAILURE ||
+                                   code == cpr::ErrorCode::HOST_RESOLUTION_FAILURE;
+            if (transient && curl_easy_getinfo(session.GetCurlHolder()->handle,
+                                               CURLINFO_REQUEST_SIZE, &sent) == CURLE_OK &&
+                sent == 0) {
+                return fail(ErrorCode::ConnectionNotEstablished, "CprHttpClient",
+                            "连接未建立，请求尚未发出（耗时 " + std::to_string(elapsed) + " ms）",
+                            static_cast<int>(code));
+            }
+            // Schannel can append system-codepage bytes that are invalid in a JSON IPC message.
+            if (code == cpr::ErrorCode::SSL_CONNECT_ERROR) {
+                const bool offline = raw.error.message.find("CRYPT_E_REVOCATION_OFFLINE") !=
+                                     std::string::npos;
+                return fail(ErrorCode::NetworkUnreachable, "CprHttpClient",
+                            offline ? "证书吊销服务不可达（CRYPT_E_REVOCATION_OFFLINE）"
+                                    : "TLS 握手失败，请检查网络或代理连接",
+                            static_cast<int>(code));
+            }
             return fail(ErrorCode::NetworkUnreachable,
                         "CprHttpClient",
                         raw.error.message.empty() ? "Network request failed" : raw.error.message,

@@ -1,3 +1,8 @@
+if(WIN32)
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/tmp")
+    set(DAILYCARD_TEST_ENV "TEMP=${CMAKE_BINARY_DIR}/tmp;TMP=${CMAKE_BINARY_DIR}/tmp")
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/infra/CMakeLists.txt")
     add_subdirectory(infra)
 endif()
@@ -18,6 +23,6 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/presentation/CMakeLists.txt")
     add_subdirectory(presentation)
 endif()
 
-if(DAILYCARD_BUILD_LINUX_DESKTOP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/platform/CMakeLists.txt")
+if(WIN32 OR DAILYCARD_BUILD_LINUX_DESKTOP)
     add_subdirectory(platform)
 endif()

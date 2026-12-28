@@ -108,6 +108,7 @@
 
 ## 8. 构建与验证参考命令
 
+- **Windows 11 x64** 在工作区根目录运行 `./build-windows.cmd`，使用 MSVC、Ninja 和 WebView2 构建并运行测试。再次编译前从托盘选择“退出 DailyCard”以释放可执行文件。
 - **前端视图层（`web-ui/`）**：
   - 类型检查：`npm --prefix web-ui run typecheck`
   - 生产构建：`npm --prefix web-ui run build`
@@ -115,3 +116,9 @@
   - 配置构建：`cmake -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo`
   - 编译目标：`cmake --build build -j`
   - 运行测试：`ctest --test-dir build --output-on-failure`
+
+## 9. Windows 工作区数据边界
+
+- 工作区必须位于 C 盘之外。Windows 版的数据库、用户设置、密钥密文、自定义提示词、日志、临时文件及 WebView2 用户数据统一放在工作区根目录的 `.dailycard/` 下。目录不可用时应报告错误，不向 AppData 或系统临时目录回退。
+- 构建依赖、npm 缓存和测试临时文件均留在工作区内。运行数据与构建产物必须由 Git 忽略。内置模板、种子卡、源码和依赖锁文件继续纳入版本管理。
+- 登录自启动由用户在托盘菜单中显式切换。Windows 启动项仅登记可执行文件路径，关闭时移除本程序登记的启动项。

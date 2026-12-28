@@ -14,4 +14,4 @@ target_link_libraries(dc_domain
     PUBLIC  dc_contracts
 )
 
-target_compile_options(dc_domain PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(dc_domain PRIVATE ${DAILYCARD_WARNINGS})

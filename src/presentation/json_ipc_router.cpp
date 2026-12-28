@@ -130,6 +130,18 @@ void JsonIpcRouter::handleRpc(const std::string& rawRequestJson,
         reply(makeResultShellResponse(reqId, shellController_.setMinimizedToTray(false, openCard)));
         return;
     }
+    if (method == "shell.beginPillDrag") {
+        for (const auto key : {"x", "y"}) {
+            if (!params.contains(key) || !params[key].is_number_integer() ||
+                params[key] < 0 || params[key] > 32767) {
+                reply(makeErrorResponse(reqId, ErrorCode::InvalidArgument, "Invalid drag origin"));
+                return;
+            }
+        }
+        const bool captured = shellController_.beginPillDrag(params["x"].get<int>(), params["y"].get<int>());
+        reply(makeOkResponse(reqId, nlohmann::json{{"captured", captured}}));
+        return;
+    }
     if (method == "shell.movePillBy") {
         if (!params.contains("dx") || !params["dx"].is_number_integer() ||
             !params.contains("dy") || !params["dy"].is_number_integer()) {

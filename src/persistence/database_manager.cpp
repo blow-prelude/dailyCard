@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS app_kv_settings (
 } // namespace
 
 DatabaseManager::DatabaseManager(const pal::IPlatformPaths& paths)
-    : dbSpec_((paths.dataDir() / "dailycard.db").string()),
+    : dbSpec_((paths.dataDir() / "dailycard.db").u8string()),
       impl_(std::make_unique<Impl>()) {}
 
 DatabaseManager::DatabaseManager(std::string dbPathOrMemory)
@@ -83,7 +83,7 @@ VoidResult DatabaseManager::initialize(const std::string& appliedAtIso) {
                         "Database path must not be empty");
         }
         if (dbSpec_ != ":memory:") {
-            const std::filesystem::path p(dbSpec_);
+            const auto p = std::filesystem::u8path(dbSpec_);
             if (p.has_parent_path()) {
                 std::error_code ec;
                 std::filesystem::create_directories(p.parent_path(), ec);
@@ -97,6 +97,7 @@ VoidResult DatabaseManager::initialize(const std::string& appliedAtIso) {
 
         auto db = std::make_unique<SQLite::Database>(
             dbSpec_, SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+        db->exec("PRAGMA temp_store = MEMORY;");
         db->exec("PRAGMA journal_mode = WAL;");
         db->exec("PRAGMA synchronous = NORMAL;");
         db->exec("PRAGMA foreign_keys = ON;");

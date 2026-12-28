@@ -436,6 +436,9 @@ export class MockBridgeTransport implements IBridgeTransport {
         return this.buildSnapshot() as RpcMethodMap[M]['result'];
       }
 
+      case 'shell.beginPillDrag':
+        return { captured: false } as RpcMethodMap[M]['result'];
+
       case 'shell.movePillBy':
         return { ok: true } as RpcMethodMap[M]['result'];
 

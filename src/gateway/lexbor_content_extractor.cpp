@@ -392,7 +392,7 @@ Result<ports::CleanWebDocument> LexborContentExtractor::extractFromHtml(
     }
 
     static constexpr std::string_view kNoiseClasses[] = {
-        "sidebar", "navbar", "toc", "breadcrumb", "advertisement", "cookie-banner"
+        "sidebar", "navbar", "t-navbar", "toc", "breadcrumb", "advertisement", "cookie-banner"
     };
     for (const auto cls : kNoiseClasses) {
         removeByClass(doc.get(), bodyEl, cls);

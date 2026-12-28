@@ -246,7 +246,7 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
     std::string effectivePrompt = promptRes->content;
     Error lastValidationError{};
 
-    for (int synthAttempt = 0; synthAttempt < 2; ++synthAttempt) {
+    auto synthesizeAndValidate = [&]() -> Result<std::vector<CardGroup>> {
         auto rawGroupsRes = llmClient_->synthesizeGroups(
             settings.llm, effectivePrompt, evidenceBundles, *excludedRes, cancelToken);
         if (!rawGroupsRes) {
@@ -270,8 +270,11 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
             }
         }
 
-        auto validatedRes = CardBatchValidator::validateAndNormalizeBatch(
+        return CardBatchValidator::validateAndNormalizeBatch(
             namespacedGroups, evidenceBundles, *excludedRes);
+    };
+    for (int synthAttempt = 0; synthAttempt < 2; ++synthAttempt) {
+        auto validatedRes = synthesizeAndValidate();
         if (validatedRes) {
             logInfo("[Step 4/4] Validation passed; persisting 9 new cards to SQLite buffer");
             auto appendRes = cardRepo_->appendCardGroups(*validatedRes);
@@ -283,6 +286,9 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
         }
 
         lastValidationError = validatedRes.error();
+        if (lastValidationError.code != ErrorCode::ContentValidationFailed) {
+            return Unexpected(lastValidationError);
+        }
         if (synthAttempt == 0 && !cancelToken.isCancelled()) {
             if (onStageProgress) {
                 onStageProgress("3/3 正在自动修正单卡格式并重新合成…");
@@ -293,7 +299,7 @@ VoidResult CuratorPipeline::runBatch(const AppSettings& settings,
                 promptRes->content +
                 "\n\n【上一轮输出校验失败修正指令】上一轮生成因以下原因未通过硬校验：" +
                 lastValidationError.message +
-                "。请务必确保正好 3 组×每组 3 张卡（stepIndex 1,2,3）、缩短过长卡片正文（<= 160 字符）、9 张卡标题与主题互不重复，并仅使用对应证据组白名单内的 sourceUrl！";
+                "。请完整输出三组各三张递进卡片，正文不超过 160 字符，标题与主题互不重复，每张卡仅引用本组资料。";
         }
     }
 

@@ -152,6 +152,18 @@ VoidResult ShellCoordinator::start() {
     bindSurfaceRpc(*cardSurface_, cardSession_);
 
     std::weak_ptr<ShellCoordinator> weakSelf = shared_from_this();
+    pillSurface_->setCloseRequestedCallback([weakSelf]() {
+        if (auto self = weakSelf.lock()) {
+            (void)self->setMinimizedToTray(true);
+        }
+        return true;
+    });
+    cardSurface_->setCloseRequestedCallback([weakSelf]() {
+        if (auto self = weakSelf.lock()) {
+            (void)self->setCardVisible(false);
+        }
+        return true;
+    });
     cardSurface_->setFocusLostCallback([weakSelf]() {
         if (auto self = weakSelf.lock()) {
             if (self->cardVisible_) {
@@ -290,6 +302,16 @@ VoidResult ShellCoordinator::openSettingsSurface(domain::SettingsTab tab) {
     return VoidResult::ok();
 }
 
+bool ShellCoordinator::beginPillDrag(int x, int y) {
+    if (!pillSurface_ || !pillSurface_->isVisible() ||
+        x >= ShellGeometry::kPillWidth || y >= ShellGeometry::kPillHeight) {
+        return false;
+    }
+    return pillSurface_->beginMouseDrag(x, y, [weak = weak_from_this()](int dx, int dy) {
+        if (auto self = weak.lock()) self->movePillBy(dx, dy);
+    });
+}
+
 void ShellCoordinator::movePillBy(int dx, int dy) {
     if (pillSurface_ == nullptr) {
         return;
@@ -307,11 +329,12 @@ void ShellCoordinator::movePillBy(int dx, int dy) {
 
     const int newX = std::clamp(cur.x + dx, minX, maxX);
     const int newY = std::clamp(cur.y + dy, minY, maxY);
+    if (newX == cur.x && newY == cur.y) return;
 
     pillSurface_->setPosition(newX, newY);
     const pal::Rect updatedPill{newX, newY, ShellGeometry::kPillWidth, ShellGeometry::kPillHeight};
 
-    if (cardSurface_ != nullptr) {
+    if (cardVisible_ && cardSurface_ != nullptr) {
         const pal::Rect cardRect = ShellGeometry::computeCardBounds(workArea, updatedPill);
         cardSurface_->setPosition(cardRect.x, cardRect.y);
     }
@@ -334,6 +357,7 @@ void ShellCoordinator::shutdown() {
     if (dragSaveTimerId_ != 0 && scheduler_ != nullptr) {
         scheduler_->cancelTimer(dragSaveTimerId_);
         dragSaveTimerId_ = 0;
+        (void)preferencesStore_->savePreferences(prefs_);
     }
 
     closeSettingsSurface();

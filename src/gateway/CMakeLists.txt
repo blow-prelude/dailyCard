@@ -14,4 +14,4 @@ target_link_libraries(dc_gateway
             nlohmann_json::nlohmann_json
 )
 
-target_compile_options(dc_gateway PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(dc_gateway PRIVATE ${DAILYCARD_WARNINGS})

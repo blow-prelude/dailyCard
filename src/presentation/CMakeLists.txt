@@ -13,4 +13,4 @@ target_link_libraries(dc_presentation
     PRIVATE nlohmann_json::nlohmann_json
 )
 
-target_compile_options(dc_presentation PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(dc_presentation PRIVATE ${DAILYCARD_WARNINGS})

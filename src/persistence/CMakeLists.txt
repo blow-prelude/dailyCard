@@ -16,4 +16,4 @@ target_link_libraries(dc_persistence
             Threads::Threads
 )
 
-target_compile_options(dc_persistence PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(dc_persistence PRIVATE ${DAILYCARD_WARNINGS})

@@ -9,6 +9,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <set>
+#include <sstream>
 
 namespace dailycard::gateway {
 
@@ -205,6 +206,71 @@ std::string nodeTextTrimmed(lxb_dom_node_t* node) {
         std::string_view(reinterpret_cast<const char*>(raw), len));
 }
 
+// Bing can return an entire first page about "linux" or "cppreference" alone.
+// Prefer the concrete symbol in a short technical query.
+std::string searchTerm(const std::string& query) {
+    std::istringstream words(query);
+    std::string first;
+    const bool cppIndex = startsWithIgnoreCase(query, "cppreference ") ||
+                          startsWithIgnoreCase(query, "std::");
+    for (std::string word; words >> word;) {
+        const auto lower = toLowerAscii(word);
+        if (lower == "cppreference" || lower == "man7" || lower == "linux" ||
+            lower == "c++" || lower == "cpp") continue;
+        if (word.rfind("std::", 0) == 0) word.erase(0, 5);
+        // The standard library index lists the owning type, not its members.
+        if (const auto end = word.find_first_of(":<("); end != std::string::npos) {
+            word.resize(end);
+        }
+        if (word.empty()) continue;
+        if (cppIndex || word.find('_') != std::string::npos) return word;
+        // For phrases such as "close 返回值 EBADF fd 泄漏 lsof 排查", use the
+        // accompanying tool or API instead of a common English verb.
+        if ((first == "close" || first == "open" || first == "read" || first == "write") &&
+            word.size() >= 4 && word != "stdio" &&
+            word.find_first_not_of("abcdefghijklmnopqrstuvwxyz") == std::string::npos) {
+            return word;
+        }
+        if (first.empty()) first = word;
+    }
+    return first.empty() ? query : first;
+}
+
+Result<std::vector<ports::WebSearchHit>> lookupCppSymbol(
+    pal::IHttpClient& http, const std::string& symbol, const CancelToken& cancelToken) {
+    pal::HttpRequest req;
+    req.url = "https://cppreference.cn/cpp/symbol_index";
+    req.transferTimeoutMs = 15000;
+    auto page = http.execute(req, cancelToken);
+    if (!page) return Unexpected(page.error());
+    std::vector<ports::WebSearchHit> hits;
+    if (page->statusCode != 200) return hits;
+    UniqueLexborDoc doc(lxb_html_document_create());
+    if (!doc || lxb_html_document_parse(doc.get(),
+            reinterpret_cast<const lxb_char_t*>(page->body.data()), page->body.size()) != LXB_STATUS_OK) {
+        return fail(ErrorCode::ExtractionFailed, "CompositeWebSearchEngine", "Invalid C++ symbol index");
+    }
+    const auto body = lxb_html_document_body_element(doc.get());
+    UniqueLexborCollection links(lxb_dom_collection_make(&doc->dom_document, 64));
+    if (!body || !links) return hits;
+    lxb_dom_elements_by_tag_name(lxb_dom_interface_element(body), links.get(),
+                                 reinterpret_cast<const lxb_char_t*>("a"), 1U);
+    for (std::size_t i = 0; i < lxb_dom_collection_length(links.get()); ++i) {
+        auto anchor = lxb_dom_collection_element(links.get(), i);
+        const auto label = nodeTextTrimmed(lxb_dom_interface_node(anchor));
+        if (label != symbol && label != symbol + "<>()" && label != symbol + "()") continue;
+        std::size_t len = 0;
+        const auto href = lxb_dom_element_get_attribute(
+            anchor, reinterpret_cast<const lxb_char_t*>("href"), 4U, &len);
+        if (!href) continue;
+        const std::string path(reinterpret_cast<const char*>(href), len);
+        if (path.rfind("/cpp/", 0) == 0 && path.find("..") == std::string::npos) {
+            hits.push_back({"std::" + symbol, "https://cppreference.cn" + path, {}, 0});
+        }
+    }
+    return hits;
+}
+
 } // namespace
 
 CompositeWebSearchEngine::CompositeWebSearchEngine(
@@ -279,6 +345,14 @@ bool CompositeWebSearchEngine::isBlacklistedUrl(std::string_view url) {
         "quora.com",
         "pinterest.com",
         "baike.baidu.com",
+        "dictionary.cambridge.org",
+        "iciba.com",
+        "koolearn.com",
+        "dictionary.net",
+        "dict.cn",
+        "deepl.com",
+        "collinsdictionary.com",
+        "learn-en.org",
         "duckduckgo.com",
         "bing.com",
         "microsoft.com",
@@ -294,6 +368,10 @@ bool CompositeWebSearchEngine::isBlacklistedUrl(std::string_view url) {
     if (path.empty() || path == "/") {
         return true;
     }
+    if (path == "/main_page" || path == "/%e9%a6%96%e9%a1%b5" ||
+        path == "/cpp/" || path == "/cpp/language") return true;
+    const auto page = path.substr(path.rfind('/') + 1);
+    if (page == "login" || page == "signin") return true;
 
     static constexpr std::string_view kBlockedExts[] = {
         ".pdf", ".zip", ".tar.gz", ".tgz", ".xz", ".7z", ".deb", ".rpm", ".exe", ".png", ".jpg"
@@ -435,6 +513,20 @@ Result<std::vector<ports::WebSearchHit>> CompositeWebSearchEngine::search(
         filtered = filterAndRank(std::move(rawHits));
     }
 
+    const auto term = searchTerm(cleanQuery);
+    if (filtered.empty() && (startsWithIgnoreCase(cleanQuery, "cppreference ") ||
+                             startsWithIgnoreCase(cleanQuery, "std::"))) {
+        auto matches = lookupCppSymbol(*httpClient_, term, cancelToken);
+        if (matches) {
+            filtered = filterAndRank(std::move(*matches));
+            activeProvider = "CppreferenceIndex";
+        } else if (matches.error().code == ErrorCode::Cancelled) {
+            return Unexpected(matches.error());
+        } else {
+            logWarn("C++ index unavailable: " + matches.error().message);
+        }
+    }
+
     // Channel 2: DuckDuckGo HTML (zero-key primary)
     if (filtered.empty()) {
         auto ddgRes = searchViaDuckDuckGoHtml(encodedQuery, cancelToken);
@@ -454,7 +546,9 @@ Result<std::vector<ports::WebSearchHit>> CompositeWebSearchEngine::search(
 
     // Channel 3: Bing HTML fallback (resilient when shared TUN/proxy exit IP gets DDG HTTP 202)
     if (filtered.empty()) {
-        auto bingRes = searchViaBingHtml(encodedQuery, cancelToken);
+        const auto bingTerm = term.find('_') != std::string::npos || cleanQuery.find(term) != 0
+                                  ? term : cleanQuery;
+        auto bingRes = searchViaBingHtml(urlEncode(bingTerm), cancelToken);
         if (!bingRes) {
             if (bingRes.error().code == ErrorCode::Cancelled) {
                 return Unexpected(bingRes.error());
@@ -462,6 +556,12 @@ Result<std::vector<ports::WebSearchHit>> CompositeWebSearchEngine::search(
             logWarn("Bing HTML fallback failed for '" + cleanQuery +
                     "': " + bingRes.error().message);
         } else if (!bingRes->empty()) {
+            const auto needle = toLowerAscii(term);
+            bingRes->erase(std::remove_if(bingRes->begin(), bingRes->end(),
+                [&](const ports::WebSearchHit& hit) {
+                    return toLowerAscii(hit.title + " " + hit.snippet + " " + extractPathLower(hit.url))
+                               .find(needle) == std::string::npos;
+                }), bingRes->end());
             filtered = filterAndRank(std::move(*bingRes));
             if (!filtered.empty()) {
                 activeProvider = "BingHTML";

@@ -17,7 +17,7 @@ let sharedTransport: IBridgeTransport | null = null;
 
 export function getBridgeTransport(): IBridgeTransport {
   if (!sharedTransport) {
-    if (typeof window !== 'undefined' && typeof window.dailycard_invoke === 'function') {
+    if (typeof window !== 'undefined' && (window.dailycard_invoke || window.chrome?.webview)) {
       sharedTransport = new NativeWebViewTransport();
     } else {
       sharedTransport = new MockBridgeTransport();

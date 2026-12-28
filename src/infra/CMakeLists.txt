@@ -17,4 +17,4 @@ target_link_libraries(dc_infra
             Threads::Threads
 )
 
-target_compile_options(dc_infra PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(dc_infra PRIVATE ${DAILYCARD_WARNINGS})

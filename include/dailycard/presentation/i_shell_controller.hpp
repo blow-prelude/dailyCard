@@ -33,6 +33,7 @@ public:
 
     virtual void activatePrimaryView() = 0;
     virtual VoidResult openSettingsSurface(domain::SettingsTab tab) = 0;
+    virtual bool beginPillDrag(int x, int y) = 0;
     virtual void movePillBy(int dx, int dy) = 0;
     virtual void shutdown() = 0;
 

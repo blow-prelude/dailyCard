@@ -1,6 +1,7 @@
 import type { ShellSnapshot } from '@/contracts/ipc';
 import { appStore } from '@/store/appStore';
 import { createSvgIcon, ICONS } from '@/utils/dom';
+import { createPillDrag } from './pillDrag';
 
 export interface PillMountOptions {
   onDragDelta?: (dx: number, dy: number) => void;
@@ -18,7 +19,7 @@ export function mountPillWidget(
 
   const pillBox = document.createElement('div');
   pillBox.className =
-    'dc-ease dc-pill-shadow flex items-center rounded-full border border-line bg-paper px-1 py-1 select-none cursor-pointer';
+    'dc-ease dc-pill-shadow flex items-center rounded-full border border-line bg-paper px-1 py-1 select-none touch-none cursor-grab active:cursor-grabbing';
 
   const mainArea = document.createElement('div');
   mainArea.className = 'flex items-center gap-2 pl-2.5 pr-1.5 py-0.5 text-xs font-medium text-ink';
@@ -51,52 +52,35 @@ export function mountPillWidget(
   wrapper.appendChild(pillBox);
   container.appendChild(wrapper);
 
-  // Drag vs click discrimination (< 4px = click, >= 4px = window drag)
-  let pointerActive = false;
-  let dragged = false;
-  let startX = 0;
-  let startY = 0;
-  let lastX = 0;
-  let lastY = 0;
+  let gesture: { id: number; track: ReturnType<typeof createPillDrag> } | undefined;
+  const moveBy = options.onDragDelta ?? ((dx: number, dy: number) => {
+    void appStore.dispatch('shell.movePillBy', { dx, dy });
+  });
+  const capture = async (x: number, y: number) => {
+    try {
+      const result = await appStore.dispatch('shell.beginPillDrag', { x, y });
+      return result.captured;
+    } catch (error) {
+      console.warn('[DailyCard] Native mouse capture unavailable, continuing in WebView', error);
+      return false;
+    }
+  };
 
   pillBox.addEventListener('pointerdown', (e: PointerEvent) => {
-    if (e.button !== 0) return;
-    pointerActive = true;
-    dragged = false;
-    startX = e.screenX;
-    startY = e.screenY;
-    lastX = e.screenX;
-    lastY = e.screenY;
+    if (e.button !== 0 || !e.isPrimary) return;
+    const nativeMouse = !options.onDragDelta && e.pointerType === 'mouse';
+    gesture = { id: e.pointerId, track: createPillDrag(e, moveBy, nativeMouse ? capture : undefined) };
     pillBox.setPointerCapture(e.pointerId);
   });
 
   pillBox.addEventListener('pointermove', (e: PointerEvent) => {
-    if (!pointerActive) return;
-    const totalDist = Math.hypot(e.screenX - startX, e.screenY - startY);
-    if (totalDist >= 4) {
-      dragged = true;
-    }
-    if (dragged) {
-      const dx = e.screenX - lastX;
-      const dy = e.screenY - lastY;
-      lastX = e.screenX;
-      lastY = e.screenY;
-      if (dx !== 0 || dy !== 0) {
-        if (options.onDragDelta) {
-          options.onDragDelta(dx, dy);
-        } else {
-          void appStore.dispatch('shell.movePillBy', { dx, dy });
-        }
-      }
-    }
+    if (gesture?.id === e.pointerId) gesture.track(e.screenX, e.screenY);
   });
 
   const finishPointer = (e: PointerEvent) => {
-    if (!pointerActive) return;
-    pointerActive = false;
-    if (pillBox.hasPointerCapture(e.pointerId)) {
-      pillBox.releasePointerCapture(e.pointerId);
-    }
+    if (gesture?.id !== e.pointerId) return;
+    const dragged = gesture.track(e.screenX, e.screenY, true);
+    gesture = undefined;
     if (!dragged) {
       const snap = appStore.currentSnapshot;
       if (snap?.pillState === 'unconfigured') {
@@ -112,9 +96,11 @@ export function mountPillWidget(
   };
 
   pillBox.addEventListener('pointerup', finishPointer);
-  pillBox.addEventListener('pointercancel', () => {
-    pointerActive = false;
-  });
+  const cancelPointer = (e: PointerEvent) => {
+    if (gesture?.id === e.pointerId) gesture = undefined;
+  };
+  pillBox.addEventListener('pointercancel', cancelPointer);
+  pillBox.addEventListener('lostpointercapture', cancelPointer);
   pillBox.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     if (options.onOpenSettingsRequested) {

@@ -36,7 +36,12 @@ void SpdlogLogger::initWithCacheDir(const std::filesystem::path& cacheDir,
             std::error_code ec;
             std::filesystem::create_directories(logDir, ec);
             if (!ec) {
-                const auto logFile = (logDir / "dailycard.log").string();
+                const auto path = logDir / "dailycard.log";
+#ifdef SPDLOG_WCHAR_FILENAMES
+                const auto& logFile = path.native();
+#else
+                const auto logFile = path.string();
+#endif
                 constexpr std::size_t kMaxSize = 5U * 1024U * 1024U;
                 constexpr std::size_t kMaxFiles = 3U;
                 sinks.push_back(std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
